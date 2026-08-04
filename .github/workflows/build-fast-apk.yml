@@ -7,7 +7,7 @@ on:
         description: Build and upload the arm64 Debug APK after checks
         required: true
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read
