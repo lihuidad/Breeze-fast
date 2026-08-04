@@ -2,6 +2,12 @@ name: Breeze Fast arm64 Debug APK
 
 on:
   workflow_dispatch:
+    inputs:
+      build_apk:
+        description: Build and upload the arm64 Debug APK after checks
+        required: true
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -40,11 +46,13 @@ jobs:
           fvm flutter --version
 
       - name: Set up Rust stable and Android target
+        if: ${{ inputs.build_apk }}
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
 
       - name: Install LLVM and libclang
+        if: ${{ inputs.build_apk }}
         shell: bash
         run: |
           sudo apt-get update
@@ -52,6 +60,7 @@ jobs:
           echo "LIBCLANG_PATH=$(llvm-config --libdir)" >> "$GITHUB_ENV"
 
       - name: Read and install project Android NDK
+        if: ${{ inputs.build_apk }}
         shell: bash
         run: |
           NDK_VERSION="$(sed -n 's/.*ndkVersion = "\([^"]*\)".*/\1/p' android/app/build.gradle.kts | head -n 1)"
@@ -71,7 +80,14 @@ jobs:
       - name: Get Flutter dependencies
         run: fvm flutter pub get
 
+      - name: Analyze Dart code
+        run: fvm flutter analyze
+
+      - name: Run Flutter tests
+        run: fvm flutter test
+
       - name: Confirm optional waifu2x component is skipped
+        if: ${{ inputs.build_apk }}
         shell: bash
         run: |
           if [ -f "android/app/src/main/jniLibs/arm64-v8a/libwaifu2x_cli.so" ]; then
@@ -81,11 +97,13 @@ jobs:
           fi
 
       - name: Build arm64 Debug APK (download test build)
+        if: ${{ inputs.build_apk }}
         run: >-
           fvm flutter build apk --debug
           --target-platform=android-arm64
 
       - name: Upload APK
+        if: ${{ inputs.build_apk }}
         uses: actions/upload-artifact@v4
         with:
           name: breeze-fast-arm64-debug
