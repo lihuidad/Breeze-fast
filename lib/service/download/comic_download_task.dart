@@ -430,6 +430,31 @@ Future<void> _saveUnifiedDownload({
     );
   }
 
+  final key = '$from:${task.comicId}';
+  final existingEntities = objectbox.unifiedDownloadBox
+      .query(UnifiedComicDownload_.uniqueKey.equals(key))
+      .build()
+      .find();
+  final existingEntity = existingEntities.isEmpty
+      ? null
+      : existingEntities.first;
+
+  // Re-running a task may contain only failed/new chapters. Preserve chapters
+  // that were already saved and replace only chapters present in this run.
+  if (existingEntity != null) {
+    final merged = <String, UnifiedComicDownloadStoredChapter>{};
+    for (final chapter in resolveStoredDownloadChapters(existingEntity)) {
+      merged[_storedChapterKey(chapter)] = chapter;
+    }
+    for (final chapter in storedChapters) {
+      merged[_storedChapterKey(chapter)] = chapter;
+    }
+    storedChapters
+      ..clear()
+      ..addAll(merged.values);
+    storedChapters.sort((left, right) => left.order.compareTo(right.order));
+  }
+
   final eps = storedChapters
       .map(
         (chapter) => normal.Ep(
@@ -454,7 +479,6 @@ Future<void> _saveUnifiedDownload({
       'downloadChapters': storedChapters.map((e) => e.toMap()).toList(),
     },
   );
-  final key = '$from:${task.comicId}';
   final coverMap = _normalizeStoredImageMap(
     _deepCopyMap(detail.comicInfo.cover.toJson()),
   );
@@ -494,22 +518,35 @@ Future<void> _saveUnifiedDownload({
     ),
     storageRoot:
         '${await getDownloadPath()}${Platform.pathSeparator}$from${Platform.pathSeparator}original${Platform.pathSeparator}${task.comicId}',
-    createdAt: now,
+    createdAt: existingEntity?.createdAt ?? now,
     updatedAt: now,
     downloadedAt: now,
     deleted: false,
     schemaVersion: 2,
   );
 
-  final temp = objectbox.unifiedDownloadBox
-      .query(UnifiedComicDownload_.uniqueKey.equals(key))
-      .build()
-      .find();
-  objectbox.unifiedDownloadBox.removeMany(temp.map((e) => e.id).toList());
+  objectbox.unifiedDownloadBox.removeMany(
+    existingEntities.map((e) => e.id).toList(),
+  );
   objectbox.unifiedDownloadBox.put(entity);
 
   // 同时建立根目录下载链接，用于新的文件夹书架视图
   ComicLinkService.addComic(key, null, ComicFolderType.download);
+}
+
+String _storedChapterKey(UnifiedComicDownloadStoredChapter chapter) {
+  for (final value in <String>[
+    chapter.storageChapterId,
+    chapter.id,
+    chapter.logicalKey,
+    chapter.taskChapterId,
+  ]) {
+    final normalized = value.trim();
+    if (normalized.isNotEmpty) {
+      return normalized;
+    }
+  }
+  return 'order:${chapter.order}';
 }
 
 Map<String, dynamic> _deepCopyMap(Object value) {
