@@ -57,7 +57,14 @@ jobs:
           NDK_VERSION="$(sed -n 's/.*ndkVersion = "\([^"]*\)".*/\1/p' android/app/build.gradle.kts | head -n 1)"
           test -n "$NDK_VERSION"
           echo "Installing NDK $NDK_VERSION"
+          set +e
           yes | sdkmanager "ndk;$NDK_VERSION"
+          SDKMANAGER_STATUS=${PIPESTATUS[1]}
+          set -e
+          if [ "$SDKMANAGER_STATUS" -ne 0 ]; then
+            echo "sdkmanager failed with exit code $SDKMANAGER_STATUS"
+            exit "$SDKMANAGER_STATUS"
+          fi
           echo "ANDROID_NDK_VERSION=$NDK_VERSION" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
 
