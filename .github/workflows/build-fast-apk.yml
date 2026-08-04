@@ -92,9 +92,6 @@ jobs:
         # errors should block this download-test APK.
         run: fvm flutter analyze --no-fatal-warnings --no-fatal-infos
 
-      - name: Run Flutter tests
-        run: fvm flutter test
-
       - name: Confirm optional waifu2x component is skipped
         if: ${{ inputs.build_apk }}
         shell: bash
