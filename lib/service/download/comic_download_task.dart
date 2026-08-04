@@ -145,36 +145,83 @@ Future<void> unifiedDownloadTask(
     }
 
     reportChapterFetchProgress(0, selectedChapters.length);
-    final chapterResponses = <UnifiedPluginChapterResponse>[];
-    for (var index = 0; index < selectedChapters.length; index++) {
-      final chapter = selectedChapters[index];
-      await ensureTaskRunning();
-      final requestChapterId = _resolveChapterRequestId(chapter);
-      final chapterExtern = _resolveChapterExtern(chapter);
-      logger.d(
-        'download getChapter plugin=$pluginId comicId=${task.comicId} chapter.id=${chapter.id} order=${chapter.order} requestChapterId=$requestChapterId storageChapterId=${chapter.effectiveStorageId} extern=$chapterExtern',
-      );
-      chapterResponses.add(
-        await _getChapterByPlugin(
-          from: from,
-          pluginId: pluginId,
-          comicId: task.comicId,
-          chapterId: requestChapterId,
-          runtimeName: runtimeName,
-          extern: {...chapterExtern, 'chapterId': requestChapterId},
-        ),
-      );
-      reportChapterFetchProgress(index + 1, selectedChapters.length);
+    final fetchedChapters = List<_FetchedChapter?>.filled(
+      selectedChapters.length,
+      null,
+    );
+    var nextChapterIndex = 0;
+    var completedChapterCount = 0;
+
+    Future<void> fetchChapterWorker() async {
+      while (true) {
+        await ensureTaskRunning();
+        final index = nextChapterIndex;
+        if (index >= selectedChapters.length) {
+          return;
+        }
+        // No await occurs between checking and incrementing, so a chapter is
+        // claimed exactly once on Dart's single isolate.
+        nextChapterIndex += 1;
+        final chapter = selectedChapters[index];
+        final requestChapterId = _resolveChapterRequestId(chapter);
+        final chapterExtern = _resolveChapterExtern(chapter);
+        logger.d(
+          'download getChapter plugin=$pluginId comicId=${task.comicId} chapter.id=${chapter.id} order=${chapter.order} requestChapterId=$requestChapterId storageChapterId=${chapter.effectiveStorageId} extern=$chapterExtern',
+        );
+        try {
+          final response = await _getChapterWithRetry(
+            from: from,
+            pluginId: pluginId,
+            comicId: task.comicId,
+            chapterId: requestChapterId,
+            runtimeName: runtimeName,
+            extern: {...chapterExtern, 'chapterId': requestChapterId},
+            taskGroupKey: task.comicId,
+          );
+          fetchedChapters[index] = _FetchedChapter(
+            selectedChapter: chapter,
+            response: response,
+          );
+        } catch (error) {
+          if (error is DownloadTaskCancelledException) {
+            rethrow;
+          }
+          logger.e(
+            'chapter info permanently failed; continuing: '
+            'plugin=$pluginId comicId=${task.comicId} chapter=$requestChapterId',
+            error: error,
+          );
+        } finally {
+          completedChapterCount += 1;
+          reportChapterFetchProgress(
+            completedChapterCount,
+            selectedChapters.length,
+          );
+        }
+      }
     }
+
+    final chapterWorkerCount = selectedChapters.length < 4
+        ? selectedChapters.length
+        : 4;
+    await Future.wait(
+      List.generate(chapterWorkerCount, (_) => fetchChapterWorker()),
+      eagerError: true,
+    );
+
+    final successfulChapters = fetchedChapters
+        .whereType<_FetchedChapter>()
+        .toList(growable: false);
 
     final jobs = <DownloadImageJob>[];
     for (
       var chapterIndex = 0;
-      chapterIndex < chapterResponses.length;
+      chapterIndex < successfulChapters.length;
       chapterIndex++
     ) {
-      final response = chapterResponses[chapterIndex];
-      final selectedChapter = selectedChapters[chapterIndex];
+      final fetched = successfulChapters[chapterIndex];
+      final response = fetched.response;
+      final selectedChapter = fetched.selectedChapter;
       for (var index = 0; index < response.chapter.docs.length; index++) {
         final doc = response.chapter.docs[index];
         jobs.add(
@@ -203,15 +250,19 @@ Future<void> unifiedDownloadTask(
       qjsTaskGroupKey: task.comicId,
       ensureTaskRunning: ensureTaskRunning,
       reporter: reporter,
-      concurrency: 5,
+      concurrency: imageConcurrencyForPlugin(pluginId),
     );
 
     await _saveUnifiedDownload(
       from: from,
       task: task,
       normalInfo: normalInfo,
-      selectedChapters: selectedChapters,
-      chapterResponses: chapterResponses,
+      selectedChapters: successfulChapters
+          .map((fetched) => fetched.selectedChapter)
+          .toList(growable: false),
+      chapterResponses: successfulChapters
+          .map((fetched) => fetched.response)
+          .toList(growable: false),
     );
     _markTaskCompleted(task.comicId);
   } finally {
@@ -271,6 +322,61 @@ Future<UnifiedPluginChapterResponse> _getChapterByPlugin({
     runtimeName: runtimeName,
     extern: extern,
   );
+}
+
+Future<UnifiedPluginChapterResponse> _getChapterWithRetry({
+  required String from,
+  required String pluginId,
+  required String comicId,
+  required String chapterId,
+  required String runtimeName,
+  required Map<String, dynamic> extern,
+  required String taskGroupKey,
+}) async {
+  Object? lastError;
+  StackTrace? lastStackTrace;
+  for (var attempt = 0; attempt <= 3; attempt++) {
+    try {
+      return await _getChapterByPlugin(
+        from: from,
+        pluginId: pluginId,
+        comicId: comicId,
+        chapterId: chapterId,
+        runtimeName: runtimeName,
+        extern: extern,
+      );
+    } catch (error, stackTrace) {
+      if (error is DownloadTaskCancelledException) {
+        rethrow;
+      }
+      lastError = error;
+      lastStackTrace = stackTrace;
+      if (attempt == 3) {
+        break;
+      }
+      final delay = Duration(seconds: 1 << attempt);
+      logger.w(
+        'chapter info failed; retrying in ${delay.inSeconds}s '
+        '(attempt ${attempt + 1}/4): plugin=$pluginId chapter=$chapterId',
+        error: error,
+      );
+      await raceWithDownloadCancel(
+        taskGroupKey,
+        Future<void>.delayed(delay),
+      );
+    }
+  }
+  Error.throwWithStackTrace(lastError!, lastStackTrace!);
+}
+
+class _FetchedChapter {
+  const _FetchedChapter({
+    required this.selectedChapter,
+    required this.response,
+  });
+
+  final DownloadChapter selectedChapter;
+  final UnifiedPluginChapterResponse response;
 }
 
 Future<void> _saveUnifiedDownload({
