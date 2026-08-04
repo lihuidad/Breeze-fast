@@ -54,6 +54,16 @@ android {
     compileSdk = 36
     ndkVersion = "29.0.14206865"
 
+    // The fast Debug build intentionally omits the optional super-resolution
+    // native library. This keeps comic download testing independent of
+    // RealSR/waifu2x/ncnn/OpenCV toolchains.
+    if (providers.gradleProperty("breeze.skipWaifu2x").orNull == "true" ||
+        providers.environmentVariable("BREEZE_SKIP_WAIFU2X").orNull == "true") {
+        packaging {
+            jniLibs.excludes.add("**/libwaifu2x_cli.so")
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_21
         targetCompatibility = JavaVersion.VERSION_21
@@ -71,6 +81,7 @@ android {
     }
 
     defaultConfig {
+        applicationId = "com.zephyr.breeze.fast"
         minSdk = flutter.minSdkVersion
         targetSdk = 36
         versionCode = flutter.versionCode

@@ -1,9 +1,9 @@
-import 'package:pool/pool.dart';
+import 'package:zephyr/config/global/global.dart';
 import 'package:zephyr/network/http/picture/picture.dart';
-import 'package:zephyr/type/enum.dart';
-
-import 'package:zephyr/i18n/strings.g.dart';
+import 'package:zephyr/plugin/plugin_registry_service.dart';
+import 'package:zephyr/service/download/download_cancel_signal.dart';
 import 'package:zephyr/service/download/download_progress_reporter.dart';
+import 'package:zephyr/type/enum.dart';
 
 class DownloadImageJob {
   const DownloadImageJob({
@@ -53,62 +53,124 @@ Future<void> downloadImageJobs({
   required DownloadProgressReporter reporter,
   Future<void> Function(Object error, DownloadImageJob job)? onError,
 }) async {
-  void updateProgress(int progress, String message) {
-    reporter.updateMessage(message);
-  }
-
   if (jobs.isEmpty) {
-    updateProgress(100, t.download.statusDownloadProgressComplete);
+    reporter.updateMessage('下载图片: 100%');
     return;
   }
 
-  final pool = Pool(concurrency ?? 5);
-  final workerCount = concurrency ?? 5;
-  var progress = 0;
-  var lastReportedPercent = 0;
-  var nextIndex = 0;
+  // A malformed plugin response can contain the same image more than once.
+  // De-duplicate before starting workers so the same path is never claimed by
+  // two workers during one task.
+  final uniqueJobs = <String, DownloadImageJob>{};
+  for (final job in jobs) {
+    final chapterKey = job.storageChapterId.isNotEmpty
+        ? job.storageChapterId
+        : job.chapterId;
+    final key = '${job.cartoonId}\u0000$chapterKey\u0000${job.path}';
+    uniqueJobs.putIfAbsent(key, () => job);
+  }
 
-  Future<void> runWorker() async {
+  final pendingJobs = uniqueJobs.values.toList(growable: false);
+  final workerCount = (concurrency ?? 12).clamp(1, pendingJobs.length) as int;
+  final failedJobs = await _runImagePass(
+    from: from,
+    jobs: pendingJobs,
+    workerCount: workerCount,
+    qjsRuntimeName: qjsRuntimeName,
+    qjsTaskGroupKey: qjsTaskGroupKey,
+    ensureTaskRunning: ensureTaskRunning,
+    reporter: reporter,
+    onError: onError,
+    messageForProgress: (percent) => '下载图片: $percent%',
+  );
+
+  if (failedJobs.isEmpty) {
+    reporter.updateMessage('下载图片: 100%');
+    return;
+  }
+
+  // The first pass already retries transient HTTP failures. A second pass is
+  // intentionally separate so the UI exposes "supplement failed images" and
+  // a restarted task only needs to process missing files.
+  reporter.updateMessage('补充失败图片中...');
+  final remainingFailedJobs = await _runImagePass(
+    from: from,
+    jobs: failedJobs,
+    workerCount: workerCount.clamp(1, failedJobs.length) as int,
+    qjsRuntimeName: qjsRuntimeName,
+    qjsTaskGroupKey: qjsTaskGroupKey,
+    ensureTaskRunning: ensureTaskRunning,
+    reporter: reporter,
+    onError: onError,
+    messageForProgress: (percent) => '补充失败图片中... $percent%',
+  );
+  if (remainingFailedJobs.isNotEmpty) {
+    logger.w(
+      'supplement image pass finished with failures: '
+      '${remainingFailedJobs.length}/${failedJobs.length}',
+    );
+  }
+}
+
+Future<List<DownloadImageJob>> _runImagePass({
+  required String from,
+  required List<DownloadImageJob> jobs,
+  required int workerCount,
+  required String qjsRuntimeName,
+  required String qjsTaskGroupKey,
+  required Future<void> Function() ensureTaskRunning,
+  required DownloadProgressReporter reporter,
+  required String Function(int percent) messageForProgress,
+  Future<void> Function(Object error, DownloadImageJob job)? onError,
+}) async {
+  var nextIndex = 0;
+  var completed = 0;
+  var lastReportedPercent = -1;
+  final failedJobs = <DownloadImageJob>[];
+
+  void report() {
+    final percent = (completed / jobs.length * 100).floor();
+    if (percent != lastReportedPercent) {
+      lastReportedPercent = percent;
+      reporter.updateMessage(messageForProgress(percent));
+    }
+  }
+
+  Future<void> worker() async {
     while (true) {
       await ensureTaskRunning();
-      DownloadImageJob? job;
-      await pool.withResource(() async {
-        if (nextIndex >= jobs.length) {
-          return;
-        }
-        job = jobs[nextIndex];
-        nextIndex += 1;
-      });
-      if (job == null) {
+      final index = nextIndex;
+      if (index >= jobs.length) {
         return;
       }
-      await _downloadSingleJob(
+      // Synchronous claim: no worker can receive the same index.
+      nextIndex += 1;
+      final job = jobs[index];
+      final success = await _downloadSingleJob(
         from: from,
-        job: job!,
+        job: job,
         qjsRuntimeName: qjsRuntimeName,
         qjsTaskGroupKey: qjsTaskGroupKey,
         onError: onError,
         pictureType: PictureType.page,
       );
-      progress++;
-      final currentPercent = (progress / jobs.length * 100).floor();
-      if (currentPercent > lastReportedPercent) {
-        lastReportedPercent = currentPercent;
-        updateProgress(
-          currentPercent,
-          t.download.statusDownloadProgress(percent: currentPercent),
-        );
+      if (!success) {
+        failedJobs.add(job);
       }
+      completed += 1;
+      report();
       await ensureTaskRunning();
     }
   }
 
-  final tasks = List.generate(workerCount, (_) => runWorker());
-
-  await Future.wait(tasks, eagerError: true);
+  await Future.wait(
+    List.generate(workerCount, (_) => worker()),
+    eagerError: true,
+  );
+  return failedJobs;
 }
 
-Future<void> _downloadSingleJob({
+Future<bool> _downloadSingleJob({
   required String from,
   required DownloadImageJob job,
   required String qjsRuntimeName,
@@ -132,13 +194,52 @@ Future<void> _downloadSingleJob({
       extern: job.extern,
     );
     if (result == '404') {
-      return;
+      logger.w(
+        'image download failed after retries: '
+        'source=$from chapter=${job.chapterId} path=${job.path}',
+      );
+      return false;
     }
+    return true;
   } catch (error) {
-    if (onError != null) {
-      await onError(error, job);
-      return;
+    if (error is DownloadTaskCancelledException) {
+      rethrow;
     }
-    return;
+    logger.w(
+      'image download error: source=$from chapter=${job.chapterId} '
+      'path=${job.path}',
+      error: error,
+    );
+    if (onError != null) {
+      try {
+        await onError(error, job);
+      } catch (callbackError) {
+        logger.w('image failure callback failed', error: callbackError);
+      }
+      return false;
+    }
+    return false;
   }
+}
+
+const _kJmPluginUuid = 'bf99008d-010b-4f17-ac7c-61a9b57dc3d9';
+
+int imageConcurrencyForPlugin(String pluginId) {
+  final normalized = pluginId.trim().toLowerCase();
+  if (normalized == _kJmPluginUuid) {
+    return 8;
+  }
+  final pluginInfo = PluginRegistryService.I.getCachedPluginInfo(pluginId);
+  final searchable = [
+    normalized,
+    pluginInfo?['name']?.toString().toLowerCase() ?? '',
+    pluginInfo?['npmName']?.toString().toLowerCase() ?? '',
+    pluginInfo?['repo']?.toString().toLowerCase() ?? '',
+    PluginRegistryService.I.getByUuid(pluginId)?.originScript.toLowerCase() ??
+        '',
+  ].join(' ');
+  if (searchable.contains('hitomi')) {
+    return 16;
+  }
+  return 12;
 }
