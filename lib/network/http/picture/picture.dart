@@ -69,7 +69,10 @@ Future<String> getCachePicture({
     if (await file.exists()) {
       try {
         // 尝试读取文件大小以确保文件可访问
-        await file.length();
+        final existingLength = await file.length();
+        if (existingLength <= 0) {
+          throw StateError('downloaded image is empty: $existingFilePath');
+        }
         // 超分 + WebP 转换统一封装，内部会判断分辨率并保留原文件名
         if (pictureType == PictureType.page) {
           await RealSrSuperResolution.upscaleAndConvertToWebp(existingFilePath);
@@ -306,7 +309,10 @@ Future<String> downloadPicture({
     if (await file.exists()) {
       try {
         // 尝试读取文件大小以确保文件可访问
-        await file.length();
+        final existingLength = await file.length();
+        if (existingLength <= 0) {
+          throw StateError('downloaded image is empty: $existingFilePath');
+        }
         if (existingFilePath != downloadFilePath) {
           await copyFile(cacheFilePath, downloadFilePath);
         }

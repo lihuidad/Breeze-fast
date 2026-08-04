@@ -66,12 +66,23 @@ Future<void> downloadImageJobs({
     final chapterKey = job.storageChapterId.isNotEmpty
         ? job.storageChapterId
         : job.chapterId;
-    final key = '${job.cartoonId}\u0000$chapterKey\u0000${job.path}';
+    // Use the same normalized file name as downloadPicture. Plugin responses
+    // can spell the same target as `1.jpg`, `/1.jpg`, or a nested URL path;
+    // de-duplicating the raw value would let two workers write one file.
+    String normalizedPath;
+    try {
+      normalizedPath = normalizeStoredAssetPath(job.path);
+    } catch (_) {
+      // Keep malformed entries isolated to their own worker. The normal
+      // download path will report the actual error without aborting the book.
+      normalizedPath = job.path.trim();
+    }
+    final key = '${job.cartoonId}\u0000$chapterKey\u0000$normalizedPath';
     uniqueJobs.putIfAbsent(key, () => job);
   }
 
   final pendingJobs = uniqueJobs.values.toList(growable: false);
-  final workerCount = (concurrency ?? 12).clamp(1, pendingJobs.length) as int;
+  final workerCount = (concurrency ?? 12).clamp(1, pendingJobs.length);
   final failedJobs = await _runImagePass(
     from: from,
     jobs: pendingJobs,
@@ -96,7 +107,7 @@ Future<void> downloadImageJobs({
   final remainingFailedJobs = await _runImagePass(
     from: from,
     jobs: failedJobs,
-    workerCount: workerCount.clamp(1, failedJobs.length) as int,
+    workerCount: workerCount.clamp(1, failedJobs.length),
     qjsRuntimeName: qjsRuntimeName,
     qjsTaskGroupKey: qjsTaskGroupKey,
     ensureTaskRunning: ensureTaskRunning,
