@@ -9,14 +9,22 @@ pub mod task_runtime;
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::OnceLock;
 use std::sync::mpsc;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::Duration;
-pub use support::{run_async_script, run_async_script_with_fs};
+pub use support::{run_async_script, run_async_script_unlocked, run_async_script_with_fs};
 use tiny_http::{Method as TinyMethod, Response, Server};
 
 static PNPM_CASES_BUILD: OnceLock<Result<(), String>> = OnceLock::new();
+static HTTP_TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+pub fn http_test_lock() -> MutexGuard<'static, ()> {
+    HTTP_TEST_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .expect("HTTP test lock is poisoned")
+}
 
 pub fn ensure_pnpm_cases_built() {
     let result = PNPM_CASES_BUILD.get_or_init(|| {
@@ -68,12 +76,14 @@ pub fn spawn_test_server_with_headers(
     let (tx, rx) = mpsc::channel::<()>();
 
     let handle = thread::spawn(move || {
-        for _ in 0..limit {
+        let mut served = 0;
+        while served < limit {
             if rx.try_recv().is_ok() {
                 break;
             }
             match server.recv_timeout(Duration::from_millis(500)) {
                 Ok(Some(mut request)) => {
+                    served += 1;
                     if request.url().starts_with("/slow") {
                         thread::sleep(Duration::from_millis(120));
                     }

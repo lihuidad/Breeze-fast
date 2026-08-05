@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:zephyr/main.dart';
-import 'package:zephyr/network/http/picture/picture.dart';
 import 'package:zephyr/network/http/plugin/qjs_download_runtime.dart';
 import 'package:zephyr/object_box/model.dart';
 import 'package:zephyr/object_box/objectbox.g.dart';
@@ -10,6 +9,7 @@ import 'package:zephyr/service/download/comic_download_task.dart';
 import 'package:zephyr/service/download/download_cancel_signal.dart';
 import 'package:zephyr/service/download/download_notification_reporter.dart';
 import 'package:zephyr/service/download/models/download_task_json.dart';
+import 'package:zephyr/service/download/download_task_status.dart';
 import 'package:zephyr/service/lifecycle/foreground_task/foreground_task_service.dart';
 
 import 'package:zephyr/util/error_filter.dart';
@@ -96,9 +96,10 @@ class DownloadQueueManager {
   }
 
   void _cancelTask(DownloadTask dbTask) {
-    dbTask.status = t.download.statusCancelling;
-    dbTask.isDownloading = false;
-    dbTask.isCompleted = true;
+    dbTask
+      ..status = downloadTaskCancelledPrefix
+      ..isDownloading = false
+      ..isCompleted = true;
     objectbox.downloadTaskBox.put(dbTask);
     triggerDownloadCancelSignal(dbTask.comicId);
 
@@ -127,11 +128,7 @@ class DownloadQueueManager {
   /// 检查任务是否已存在（未完成的任务）
   bool taskExists(String comicId) {
     final existingTask = objectbox.downloadTaskBox
-        .query(
-          DownloadTask_.comicId
-              .equals(comicId)
-              .and(DownloadTask_.isCompleted.equals(false)),
-        )
+        .query(DownloadTask_.comicId.equals(comicId))
         .build()
         .findFirst();
     return existingTask != null;
@@ -140,9 +137,21 @@ class DownloadQueueManager {
   /// 统一的队列处理入口
   Future<void> _processQueue() async {
     final pendingTasks = objectbox.downloadTaskBox
-        .query(DownloadTask_.isCompleted.equals(false))
+        .query(
+          DownloadTask_.isCompleted
+              .equals(false)
+              .and(DownloadTask_.isDownloading.equals(false)),
+        )
         .build()
-        .find();
+        .find()
+        .where(
+          (task) => isDownloadTaskPendingState(
+            isCompleted: task.isCompleted,
+            isDownloading: task.isDownloading,
+            status: task.status,
+          ),
+        )
+        .toList();
     logger.d('_processQueue: 发现 ${pendingTasks.length} 个待处理任务');
 
     if (pendingTasks.isEmpty) {
@@ -174,9 +183,15 @@ class DownloadQueueManager {
     );
 
     if (task == null) {
-      logger.w("任务 ${dbTask.comicName} 无任务信息，跳过");
-      dbTask.isCompleted = true;
+      logger.w("任务 ${dbTask.comicName} 无任务信息，标记失败");
+      dbTask
+        ..isCompleted = true
+        ..isDownloading = false
+        ..status = failedDownloadTaskStatus(
+          StateError('download task payload is missing'),
+        );
       objectbox.downloadTaskBox.put(dbTask);
+      _isProcessing = false;
       Future.microtask(() => _processQueue());
       return;
     }
@@ -237,8 +252,6 @@ class DownloadQueueManager {
     } catch (e, s) {
       if (_isTaskCancelledOrMarked(task.comicId, e)) {
         logger.i('任务已取消: ${task.comicName}');
-        await _removeCancelledTaskRecord(task.comicId, source: task.from);
-
         _progressController.add(
           DownloadProgress(
             comicName: task.comicName,
@@ -248,7 +261,6 @@ class DownloadQueueManager {
       } else {
         if (_isTaskGoneOrCompleted(task.comicId)) {
           logger.i('任务状态已变更，跳过失败回写: ${task.comicName}');
-          await _removeCancelledTaskRecord(task.comicId, source: task.from);
           _progressController.add(
             DownloadProgress(
               comicName: task.comicName,
@@ -260,7 +272,10 @@ class DownloadQueueManager {
 
         logger.e("任务 ${task.comicName} 失败", error: e, stackTrace: s);
 
-        dbTask.isDownloading = false;
+        dbTask
+          ..isDownloading = false
+          ..isCompleted = true
+          ..status = failedDownloadTaskStatus(e);
         objectbox.downloadTaskBox.put(dbTask);
 
         _progressController.add(
@@ -333,16 +348,46 @@ class DownloadQueueManager {
         .build()
         .find();
 
-    final tasksToReset = pendingTasks
-        .where((task) => task.isDownloading)
-        .toList();
-
-    if (tasksToReset.isNotEmpty) {
-      for (final task in tasksToReset) {
-        task.isDownloading = false;
+    final tasksToReset = <DownloadTask>[];
+    final tasksToTerminate = <DownloadTask>[];
+    for (final task in pendingTasks) {
+      if (task.isDownloading) {
+        task
+          ..isDownloading = false
+          ..isCompleted = false
+          ..status = t.download.statusWaiting;
+        tasksToReset.add(task);
+        continue;
       }
-      objectbox.downloadTaskBox.putMany(tasksToReset);
-      logger.d("重置了 ${tasksToReset.length} 个任务的下载状态");
+
+      // Older builds persisted a failure as an ordinary idle task. Convert
+      // those records once at startup so they cannot re-enter the watcher
+      // forever after upgrading.
+      if (!isDownloadTaskPendingState(
+        isCompleted: task.isCompleted,
+        isDownloading: task.isDownloading,
+        status: task.status,
+      )) {
+        continue;
+      }
+      if (task.status.isNotEmpty && task.status != t.download.statusWaiting) {
+        task
+          ..isCompleted = true
+          ..isDownloading = false
+          ..status = failedDownloadTaskStatus(
+            StateError('download stopped before a terminal state was saved'),
+          );
+        tasksToTerminate.add(task);
+      }
+    }
+
+    if (tasksToReset.isNotEmpty || tasksToTerminate.isNotEmpty) {
+      final tasksToSave = [...tasksToReset, ...tasksToTerminate];
+      objectbox.downloadTaskBox.putMany(tasksToSave);
+      logger.d(
+        'reset download tasks: running=${tasksToReset.length}, '
+        'legacyFailures=${tasksToTerminate.length}',
+      );
     }
   }
 
@@ -356,11 +401,40 @@ class DownloadQueueManager {
         .watch(triggerImmediately: true);
 
     _watchSubscription = watchedQuery.listen((query) {
-      final pendingTasks = query.find();
+      final pendingTasks = query
+          .find()
+          .where(
+            (task) => isDownloadTaskPendingState(
+              isCompleted: task.isCompleted,
+              isDownloading: task.isDownloading,
+              status: task.status,
+            ),
+          )
+          .toList();
       if (pendingTasks.isNotEmpty && !_isProcessing) {
         _processQueue();
       }
     });
+  }
+
+  /// 将一个终止失败任务重新放回队列。已成功保存的章节和图片不会被清理，
+  /// 因此重试只会补齐缺失内容。
+  void retryTask(int taskId) {
+    final task = objectbox.downloadTaskBox.get(taskId);
+    if (task == null || !isDownloadTaskFailedStatus(task.status)) {
+      return;
+    }
+    if (taskExists(task.comicId) && task.id != taskId) {
+      return;
+    }
+    task
+      ..isCompleted = false
+      ..isDownloading = false
+      ..status = t.download.statusWaiting;
+    objectbox.downloadTaskBox.put(task);
+    if (!_isProcessing) {
+      unawaited(_processQueue());
+    }
   }
 
   void stopWatchingTasks() {
@@ -373,51 +447,14 @@ class DownloadQueueManager {
     stopWatchingTasks();
   }
 
-  Future<void> _removeCancelledTaskRecord(
-    String comicId, {
-    String? source,
-  }) async {
-    final cancelledTasks = objectbox.downloadTaskBox
-        .query(DownloadTask_.comicId.equals(comicId))
-        .build()
-        .find();
-    final fallbackSource = cancelledTasks.isNotEmpty
-        ? (cancelledTasks.first.taskInfo?.from ?? "")
-        : "";
-    final resolvedSource = (source ?? fallbackSource).trim();
-    if (cancelledTasks.isNotEmpty) {
-      objectbox.downloadTaskBox.removeMany(
-        cancelledTasks.map((e) => e.id).toList(),
-      );
-    }
-    await _deleteCancelledTaskFiles(comicId, source: resolvedSource);
-  }
-
-  Future<void> _deleteCancelledTaskFiles(
-    String comicId, {
-    required String source,
-  }) async {
-    if (comicId.trim().isEmpty || source.trim().isEmpty) {
-      return;
-    }
-    try {
-      await deleteComicDownloadDirectory(source, comicId.trim());
-      logger.i('已删除取消任务文件夹: $source:$comicId');
-    } catch (e, s) {
-      logger.w(
-        '删除取消任务文件夹失败: comicId=$comicId, source=$source',
-        error: e,
-        stackTrace: s,
-      );
-    }
-  }
-
   /// 删除所有已完成的任务记录
   void _removeAllCompletedTasks() {
     final completedTasks = objectbox.downloadTaskBox
         .query(DownloadTask_.isCompleted.equals(true))
         .build()
-        .find();
+        .find()
+        .where((task) => task.status == t.download.notificationCompleteTitle)
+        .toList();
 
     if (completedTasks.isNotEmpty) {
       objectbox.downloadTaskBox.removeMany(

@@ -119,6 +119,10 @@ Future<void> main(List<String> args) async {
   // 1. 基础初始化
   WidgetsFlutterBinding.ensureInitialized();
 
+  if (Platform.isWindows) {
+    await _configureWindowsFileLogger();
+  }
+
   // 先生成本地同步设备 ID，后续文件夹/链接的版本向量会使用它
   await ensureSyncDeviceId();
 
@@ -232,6 +236,20 @@ Future<void> main(List<String> args) async {
       }
     },
   );
+}
+
+Future<void> _configureWindowsFileLogger() async {
+  try {
+    final logFile = await getLogPath();
+    final fileLogger = Logger(
+      printer: TersePrettyPrinter(),
+      output: MultiOutput([ConsoleOutput(), FileOutput(file: logFile)]),
+    );
+    await fileLogger.init;
+    logger = fileLogger;
+  } catch (error) {
+    debugPrint('初始化 Windows 文件日志失败: $error');
+  }
 }
 
 Future<(GlobalSettingCubit, PluginRegistryCubit)> _initServices() async {

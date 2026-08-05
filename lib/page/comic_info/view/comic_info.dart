@@ -201,7 +201,7 @@ class _ComicInfoState extends State<_ComicInfo>
                   FluentPopupMenuItem<MenuOption>(
                     value: MenuOption.export,
                     leading: const Icon(Icons.save_alt),
-                    title: Text(t.comicInfo.exportComic),
+                    title: Text('${t.comicInfo.exportComic} → Breeze'),
                   ),
                 );
               }

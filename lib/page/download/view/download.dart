@@ -35,6 +35,7 @@ class _DownloadPageState extends State<DownloadPage> {
 
   late List<DownloadChapter> _chapters;
   late Map<String, bool> _downloadInfo;
+  final Set<String> _alreadyDownloaded = <String>{};
   late UnifiedComicDownload? comicDownloadInfo;
 
   void onUpdateDownloadInfo(String selectionKey) {
@@ -68,12 +69,14 @@ class _DownloadPageState extends State<DownloadPage> {
       final storedChapters = resolveDownloadChapters(comicDownloadInfo!);
       const matcher = DownloadChapterMatcher();
       for (final chapter in _chapters) {
-        final isDownloaded = storedChapters.any(
+        final isAlreadyDownloaded = storedChapters.any(
           (stored) =>
               matcher.matches(stored, chapter.id) ||
               stored.order == chapter.order,
         );
-        _downloadInfo[chapter.id] = isDownloaded;
+        if (isAlreadyDownloaded) {
+          _alreadyDownloaded.add(chapter.id);
+        }
       }
     }
   }
@@ -124,6 +127,7 @@ class _DownloadPageState extends State<DownloadPage> {
                 child: EpsWidget(
                   chapter: chapter,
                   downloaded: _downloadInfo[chapter.id] ?? false,
+                  alreadyDownloaded: _alreadyDownloaded.contains(chapter.id),
                   onUpdateDownloadInfo: onUpdateDownloadInfo,
                 ),
               );

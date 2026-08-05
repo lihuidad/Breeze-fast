@@ -37,13 +37,21 @@ Future<String> getAppDirectory() async {
   }
 }
 
+/// Windows Fast uses a dedicated data root so an installed original Breeze
+/// build cannot reuse its database, downloads, cache, or logs.
+Future<String> _getWindowsFastDataRoot() async {
+  final appDir = await getAppDirectory();
+  final dataRoot = p.join(appDir, '..', 'breeze_fast_data');
+  await _ensureDirExists(dataRoot);
+  return dataRoot;
+}
+
 /// 获取数据库路径
 Future<String> getDbPath() async {
   String dbDirPath;
 
   if (_isPortableStrategy) {
-    final appDir = await getAppDirectory();
-    dbDirPath = p.join(appDir, '..', 'db');
+    dbDirPath = p.join(await _getWindowsFastDataRoot(), 'db');
   } else if (Platform.isAndroid) {
     // Android: ⚠️ 严禁修改
     final appDir = await getAppDirectory();
@@ -62,8 +70,7 @@ Future<String> getDbPath() async {
 Future<String> getFilePath() async {
   String path;
   if (_isPortableStrategy) {
-    final appDir = await getAppDirectory();
-    path = p.join(appDir, '..', 'files');
+    path = p.join(await _getWindowsFastDataRoot(), 'files');
   } else {
     final appDir = await getAppDirectory();
     path = p.join(appDir, "files");
@@ -76,8 +83,7 @@ Future<String> getFilePath() async {
 /// 获取缓存路径
 Future<String> getCachePath() async {
   if (_isPortableStrategy) {
-    final appDir = await getAppDirectory();
-    final path = p.join(appDir, '..', 'cache');
+    final path = p.join(await _getWindowsFastDataRoot(), 'cache');
     await _ensureDirExists(path);
     return path;
   } else if (_isStandardDesktop) {
@@ -108,8 +114,7 @@ Future<File> getLogPath() async {
   String logDirPath;
 
   if (_isPortableStrategy) {
-    final appDir = await getAppDirectory();
-    logDirPath = p.join(appDir, '..', 'log');
+    logDirPath = p.join(await _getWindowsFastDataRoot(), 'log');
   } else if (Platform.isAndroid) {
     final docDir = await getApplicationDocumentsDirectory();
     logDirPath = p.join(docDir.path, 'log');

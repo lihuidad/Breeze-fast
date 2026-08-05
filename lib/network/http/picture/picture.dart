@@ -1,10 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as file_path;
 import 'package:zephyr/main.dart';
+import 'package:zephyr/service/download/download_tuning.dart';
 import 'package:zephyr/network/http/plugin/qjs_download_runtime.dart';
 import 'package:zephyr/type/enum.dart';
 import 'package:zephyr/type/pipe.dart';
@@ -120,7 +122,7 @@ Future<String> getCachePicture({
   );
 
   if (resolvedFrom == _kJmPluginUuid && pictureType == PictureType.page) {
-    await decodeAndSaveImage(
+    await decodeAndSaveImageAtomically(
       imageData,
       chapterId.let(toInt),
       newCacheFilePath,
@@ -239,6 +241,49 @@ Future<String> findCachedPicturePath({
   return existingFilePath;
 }
 
+/// Whether a download-part file exists for this logical image. Part files are
+/// intentionally never treated as completed images, but keeping them lets a
+/// later task retry the missing image without losing the rest of the comic.
+Future<bool> hasPartialPictureFile({
+  required String from,
+  required String path,
+  required String cartoonId,
+  String chapterId = '',
+  PictureType pictureType = PictureType.page,
+}) async {
+  final resolvedFrom = normalizePluginId(from);
+  final directPath = path.trim();
+  if (resolvedFrom.isEmpty || directPath.isEmpty) {
+    return false;
+  }
+  final encodedPath = encodePath(path: directPath);
+  final encodedCartoonId = encodePath(path: cartoonId.trim());
+  final encodedChapterId = encodePath(path: chapterId.trim());
+  final candidates = [
+    _buildStoredFilePath(
+      await getCachePath(),
+      resolvedFrom,
+      encodedPath,
+      encodedCartoonId,
+      pictureType == PictureType.cover ? '' : encodedChapterId,
+    ),
+    _buildStoredFilePath(
+      await getDownloadPath(),
+      resolvedFrom,
+      encodedPath,
+      encodedCartoonId,
+      pictureType == PictureType.cover ? '' : encodedChapterId,
+      rootFolder: 'original',
+    ),
+  ];
+  for (final candidate in candidates) {
+    if (await File('$candidate.part').exists()) {
+      return true;
+    }
+  }
+  return false;
+}
+
 Future<String> downloadPicture({
   required String from,
   String url = '',
@@ -258,7 +303,10 @@ Future<String> downloadPicture({
   if (url.isEmpty) {
     return '404';
   }
-  if (url.contains("404")) {
+  // `404` is used by some callers as a missing-image sentinel. Do not use a
+  // substring check here: valid image paths such as `0404.jpg` and
+  // `1404.jpg` also contain those characters.
+  if (url.trim() == '404') {
     return "404";
   }
 
@@ -345,7 +393,7 @@ Future<String> downloadPicture({
       qjsName: qjsName,
       qjsTaskGroupKey: qjsTaskGroupKey,
       extern: extern,
-      maxRetries: 10,
+      maxRetries: DownloadTuning.current.maxRetries,
     );
   } catch (e) {
     if (_isDownloadTaskCancelledError(e) || _isQjsRuntimeCancelledError(e)) {
@@ -358,7 +406,7 @@ Future<String> downloadPicture({
   _throwIfDownloadCancelled(qjsTaskGroupKey);
 
   if (resolvedFrom == _kJmPluginUuid && pictureType == PictureType.page) {
-    await decodeAndSaveImage(
+    await decodeAndSaveImageAtomically(
       imageData,
       chapterId.let(toInt),
       downloadFilePath,
@@ -509,10 +557,13 @@ Future<Uint8List> downloadImageWithRetry(
   String qjsTaskGroupKey = '',
   Map<String, dynamic> extern = const <String, dynamic>{},
 }) async {
+  final requestUrls = _imageRequestUrls(url);
+  final maxAttempts = retry ? max(1, maxRetries + 1) : 1;
   var attempts = 0;
-  while (true) {
+  while (attempts < maxAttempts) {
+    final requestUrl = requestUrls[attempts % requestUrls.length];
+    attempts += 1;
     try {
-      attempts += 1;
       _throwIfDownloadCancelled(qjsTaskGroupKey);
       final pluginId = source.trim();
       if (pluginId.isEmpty) {
@@ -521,7 +572,10 @@ Future<Uint8List> downloadImageWithRetry(
       final runtimeName = qjsName?.trim().isNotEmpty == true
           ? qjsName!.trim()
           : pluginId;
-      final args = <String, dynamic>{"url": url, "timeoutMs": 30000};
+      final args = <String, dynamic>{
+        "url": url,
+        "timeoutMs": DownloadTuning.current.requestTimeoutSeconds * 1000,
+      };
       if (qjsTaskGroupKey.isNotEmpty) {
         args["taskGroupKey"] = qjsTaskGroupKey;
       }
@@ -536,7 +590,7 @@ Future<Uint8List> downloadImageWithRetry(
         pluginId: pluginId,
         runtimeName: runtimeName,
         fnPath: 'fetchImageBytes',
-        argsJson: jsonEncode(args),
+        argsJson: jsonEncode({...args, "url": requestUrl}),
         taskGroupKey: qjsTaskGroupKey.isEmpty ? null : qjsTaskGroupKey,
       );
 
@@ -548,30 +602,86 @@ Future<Uint8List> downloadImageWithRetry(
       if (_isQjsRuntimeCancelledError(e)) {
         throw const DownloadTaskCancelledException();
       }
-      logger.w('fetchImageBytes failed source=$source url=$url error=$e');
+      logger.w(
+        'fetchImageBytes failed source=$source url=$requestUrl '
+        'attempt=$attempts/$maxAttempts error=$e',
+      );
       final errText = e.toString();
       final isNotFound = errText.contains('422') || errText.contains('404');
-      if (isNotFound) {
-        logger.w('下载图片资源不存在，跳过: $url');
+      final hasCdnFallback = requestUrls.length > 1;
+      final canTryAnotherCdn = hasCdnFallback && attempts < maxAttempts;
+      if (isNotFound && !canTryAnotherCdn) {
+        logger.w('下载图片资源不存在，跳过: $requestUrl');
         rethrow;
       }
 
+      if (!_isRetryableDownloadError(errText) && !canTryAnotherCdn) {
+        rethrow;
+      }
+
+      if (attempts >= maxAttempts) {
+        rethrow;
+      }
+
+      final nextUrl = requestUrls[attempts % requestUrls.length];
       if (e is TimeoutException) {
-        logger.e('下载图片超时: $url, 准备重试...($attempts/$maxRetries)');
+        logger.e('下载图片超时: $requestUrl, 准备重试...($attempts/${maxAttempts - 1})');
       } else {
-        logger.e('下载图片失败: $e, URL: $url, 准备重试...($attempts/$maxRetries)');
-      }
-
-      if (!retry || attempts >= maxRetries) {
-        rethrow;
+        logger.e(
+          '下载图片失败: $e, URL: $requestUrl, '
+          '下一次 URL: $nextUrl, 准备重试...($attempts/${maxAttempts - 1})',
+        );
       }
 
       await _delayWithCancel(
         taskGroupKey: qjsTaskGroupKey,
-        duration: const Duration(seconds: 1),
+        duration: Duration(
+          milliseconds: min(
+            30000,
+            DownloadTuning.current.retryBaseDelaySeconds *
+                    1000 *
+                    (1 << (attempts - 1)) +
+                Random().nextInt(250),
+          ),
+        ),
       );
     }
   }
+
+  throw StateError('download image exhausted retries: $url');
+}
+
+/// These image CDNs publish the same image on several numbered hosts. A
+/// single host can temporarily reject or reset an otherwise valid request, so
+/// use a sibling host on the next retry before reporting a page as permanently
+/// failed. Other URLs keep their original retry behavior.
+List<String> _imageRequestUrls(String url) {
+  final parsed = Uri.tryParse(url);
+  final host = parsed?.host.toLowerCase() ?? '';
+  final match = RegExp(r'^img\d+\.(qy0|wnimg1)\.ru$').firstMatch(host);
+  if (parsed == null || match == null) {
+    return [url];
+  }
+
+  final cdnDomain = match.group(1)!;
+  final candidates = <String>[url];
+  for (final index in [5, 4, 3, 2, 1]) {
+    final candidate = parsed
+        .replace(host: 'img$index.$cdnDomain.ru')
+        .toString();
+    if (!candidates.contains(candidate)) {
+      candidates.add(candidate);
+    }
+  }
+  return candidates;
+}
+
+bool _isRetryableDownloadError(String error) {
+  return RegExp(r'\b(408|429|5\d\d)\b').hasMatch(error) ||
+      error.contains('SocketException') ||
+      error.contains('TimeoutException') ||
+      error.contains('connection') ||
+      error.contains('timed out');
 }
 
 bool _isQjsRuntimeCancelledError(Object error) {
@@ -596,7 +706,7 @@ Future<void> _delayWithCancel({
 
 Future<void> saveImage(Uint8List imageData, String filePath) async {
   // logger.d('开始保存图片到：$filePath');
-  final targetFile = File(filePath);
+  final partialFile = File('$filePath.part');
 
   try {
     // 验证图片数据不为空
@@ -608,13 +718,15 @@ Future<void> saveImage(Uint8List imageData, String filePath) async {
     await ensureDirectoryExists(filePath);
 
     // 直接写入目标文件
-    await targetFile.writeAsBytes(imageData);
+    await partialFile.writeAsBytes(imageData, flush: true);
+    await partialFile.rename(filePath);
 
     // logger.d('图片已保存到：$filePath');
   } catch (e) {
     // 如果发生异常，删除不完整的文件
-    if (await targetFile.exists()) {
-      await targetFile.delete();
+    if (!DownloadTuning.current.resumePartialDownloads &&
+        await partialFile.exists()) {
+      await partialFile.delete();
     }
     logger.e('保存图片失败: $e');
     throw Exception('保存图片失败: $e 404');
@@ -649,6 +761,33 @@ Future<void> decodeAndSaveImage(
     await antiObfuscationPicture(imageInfo: imageInfo);
   } catch (e, s) {
     logger.e(e, stackTrace: s);
+    rethrow;
+  }
+}
+
+/// Decode obfuscated images through a temporary path and publish the final
+/// file only after decoding has completed successfully.
+Future<void> decodeAndSaveImageAtomically(
+  Uint8List imgData,
+  int chapterId,
+  String fileName,
+  String url,
+) async {
+  final partialPath = '$fileName.part';
+  await ensureDirectoryExists(partialPath);
+  try {
+    await decodeAndSaveImage(imgData, chapterId, partialPath, url);
+    final partialFile = File(partialPath);
+    if (!await partialFile.exists() || await partialFile.length() == 0) {
+      throw StateError('decoded image is empty: $partialPath');
+    }
+    await partialFile.rename(fileName);
+  } catch (_) {
+    // Keep the .part marker for export diagnostics and the next retry.
+    if (!DownloadTuning.current.resumePartialDownloads &&
+        await File(partialPath).exists()) {
+      await File(partialPath).delete();
+    }
     rethrow;
   }
 }

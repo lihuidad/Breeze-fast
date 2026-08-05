@@ -1,6 +1,11 @@
 use crate::web_runtime::{configure_http_client, current_http_client_config};
 
 pub fn run_async_script(script: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let _http_test_lock = crate::tests::http_test_lock();
+    run_async_script_unlocked(script)
+}
+
+pub fn run_async_script_unlocked(script: &str) -> Result<String, Box<dyn std::error::Error>> {
     let previous = current_http_client_config();
     if !previous.allow_private_network {
         let mut config = previous.clone();
@@ -17,6 +22,13 @@ pub fn run_async_script(script: &str) -> Result<String, Box<dyn std::error::Erro
 }
 
 pub fn run_async_script_with_fs(script: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let _http_test_lock = crate::tests::http_test_lock();
+    run_async_script_with_fs_unlocked(script)
+}
+
+pub fn run_async_script_with_fs_unlocked(
+    script: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
     let previous = current_http_client_config();
     if !previous.allow_private_network {
         let mut config = previous.clone();

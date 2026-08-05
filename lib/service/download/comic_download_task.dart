@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 import 'package:zephyr/config/global/global.dart';
+import 'package:zephyr/service/download/download_tuning.dart';
 import 'package:zephyr/main.dart';
 import 'package:zephyr/network/http/picture/picture.dart';
 import 'package:zephyr/network/http/plugin/qjs_download_runtime.dart';
@@ -31,6 +32,7 @@ Future<void> unifiedDownloadTask(
   DownloadTaskJson task,
 ) async {
   await ensureSyncDeviceId();
+  final tuning = await DownloadTuning.load();
   logger.d('unifiedDownloadTask received payload=${task.toJson()}');
   final pluginId = (task.from).trim();
   final from = pluginId;
@@ -177,6 +179,8 @@ Future<void> unifiedDownloadTask(
             runtimeName: runtimeName,
             extern: {...chapterExtern, 'chapterId': requestChapterId},
             taskGroupKey: task.comicId,
+            maxRetries: tuning.maxRetries,
+            retryBaseDelaySeconds: tuning.retryBaseDelaySeconds,
           );
           fetchedChapters[index] = _FetchedChapter(
             selectedChapter: chapter,
@@ -201,9 +205,10 @@ Future<void> unifiedDownloadTask(
       }
     }
 
-    final chapterWorkerCount = selectedChapters.length < 4
+    final chapterConcurrency = tuning.chapterConcurrency;
+    final chapterWorkerCount = selectedChapters.length < chapterConcurrency
         ? selectedChapters.length
-        : 4;
+        : chapterConcurrency;
     await Future.wait(
       List.generate(chapterWorkerCount, (_) => fetchChapterWorker()),
       eagerError: true,
@@ -212,6 +217,13 @@ Future<void> unifiedDownloadTask(
     final successfulChapters = fetchedChapters
         .whereType<_FetchedChapter>()
         .toList(growable: false);
+    if (successfulChapters.length != selectedChapters.length) {
+      throw StateError(
+        'chapter metadata failed: '
+        '${selectedChapters.length - successfulChapters.length}/'
+        '${selectedChapters.length} chapters unavailable',
+      );
+    }
 
     final jobs = <DownloadImageJob>[];
     for (
@@ -243,15 +255,18 @@ Future<void> unifiedDownloadTask(
       }
     });
 
-    await downloadImageJobs(
+    final imagesComplete = await downloadImageJobs(
       from: from,
       jobs: jobs,
       qjsRuntimeName: runtimeName,
       qjsTaskGroupKey: task.comicId,
       ensureTaskRunning: ensureTaskRunning,
       reporter: reporter,
-      concurrency: imageConcurrencyForPlugin(pluginId),
+      concurrency: imageConcurrencyForPlugin(pluginId, tuning: tuning),
     );
+    if (!imagesComplete) {
+      throw StateError('one or more images failed after retrying');
+    }
 
     await _saveUnifiedDownload(
       from: from,
@@ -332,10 +347,13 @@ Future<UnifiedPluginChapterResponse> _getChapterWithRetry({
   required String runtimeName,
   required Map<String, dynamic> extern,
   required String taskGroupKey,
+  required int maxRetries,
+  required int retryBaseDelaySeconds,
 }) async {
   Object? lastError;
   StackTrace? lastStackTrace;
-  for (var attempt = 0; attempt <= 3; attempt++) {
+  final maxAttempts = maxRetries.clamp(0, 10).toInt() + 1;
+  for (var attempt = 0; attempt < maxAttempts; attempt++) {
     try {
       return await _getChapterByPlugin(
         from: from,
@@ -351,19 +369,18 @@ Future<UnifiedPluginChapterResponse> _getChapterWithRetry({
       }
       lastError = error;
       lastStackTrace = stackTrace;
-      if (attempt == 3) {
+      if (attempt + 1 >= maxAttempts) {
         break;
       }
-      final delay = Duration(seconds: 1 << attempt);
+      final delay = Duration(
+        seconds: retryBaseDelaySeconds.clamp(1, 30).toInt() * (1 << attempt),
+      );
       logger.w(
         'chapter info failed; retrying in ${delay.inSeconds}s '
-        '(attempt ${attempt + 1}/4): plugin=$pluginId chapter=$chapterId',
+        '(retry ${attempt + 1}/$maxRetries): plugin=$pluginId chapter=$chapterId',
         error: error,
       );
-      await raceWithDownloadCancel(
-        taskGroupKey,
-        Future<void>.delayed(delay),
-      );
+      await raceWithDownloadCancel(taskGroupKey, Future<void>.delayed(delay));
     }
   }
   Error.throwWithStackTrace(lastError!, lastStackTrace!);
@@ -536,10 +553,10 @@ Future<void> _saveUnifiedDownload({
 
 String _storedChapterKey(UnifiedComicDownloadStoredChapter chapter) {
   for (final value in <String>[
-    chapter.storageChapterId,
-    chapter.id,
     chapter.logicalKey,
     chapter.taskChapterId,
+    chapter.storageChapterId,
+    chapter.id,
   ]) {
     final normalized = value.trim();
     if (normalized.isNotEmpty) {

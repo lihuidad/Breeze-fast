@@ -1,4 +1,6 @@
-use crate::tests::{run_async_script, spawn_test_server};
+use crate::tests::{
+    http_test_lock, run_async_script, run_async_script_unlocked, spawn_test_server,
+};
 use crate::web_runtime::{configure_http_client, current_http_client_config};
 use serde_json::Value;
 
@@ -29,6 +31,195 @@ fn fetch_get_json() {
 
     let _ = tx.send(());
     let _ = handle.join();
+}
+
+#[test]
+fn fetch_reuses_worker_http_client_for_many_requests() {
+    let (base_url, tx, handle) = spawn_test_server(8);
+    let script = format!(
+        r#"
+          (async () => {{
+            const before = JSON.parse(__runtime_stats()).httpEvented;
+            for (let i = 0; i < 6; i += 1) {{
+              const response = await fetch("{}/hello?reuse=" + i);
+              await response.text();
+            }}
+            const after = JSON.parse(__runtime_stats()).httpEvented;
+            return JSON.stringify({{
+              builds: Number(after.clientBuilds) - Number(before.clientBuilds),
+              hits: Number(after.clientCacheHits) - Number(before.clientCacheHits)
+            }});
+          }})()
+        "#,
+        base_url
+    );
+
+    let result = run_async_script(&script).expect(&crate::tr!("failed-to-execute-script"));
+    let parsed: Value = serde_json::from_str(&result).expect(&crate::tr!("failed-to-parse-result"));
+    assert_eq!(parsed["builds"], 1);
+    assert!(parsed["hits"].as_u64().unwrap_or(0) >= 5);
+
+    let _ = tx.send(());
+    let _ = handle.join();
+}
+
+#[test]
+fn concurrent_fetches_share_one_worker_http_client_build() {
+    let (base_url, tx, handle) = spawn_test_server(64);
+    let script = format!(
+        r#"
+          (async () => {{
+            const before = JSON.parse(__runtime_stats()).httpEvented;
+            const responses = await Promise.all(
+              Array.from({{ length: 20 }}, (_, i) => fetch("{}/hello?parallel=" + i))
+            );
+            const bodies = await Promise.all(responses.map((response) => response.json()));
+            const after = JSON.parse(__runtime_stats()).httpEvented;
+            return JSON.stringify({{
+              statuses: responses.map((response) => response.status),
+              paths: bodies.map((body) => body.path),
+              builds: Number(after.clientBuilds) - Number(before.clientBuilds),
+              hits: Number(after.clientCacheHits) - Number(before.clientCacheHits)
+            }});
+          }})()
+        "#,
+        base_url
+    );
+
+    let result = run_async_script(&script).expect(&crate::tr!("failed-to-execute-script"));
+    let parsed: Value = serde_json::from_str(&result).expect(&crate::tr!("failed-to-parse-result"));
+    assert_eq!(parsed["statuses"].as_array().map(Vec::len), Some(20));
+    assert!(
+        parsed["statuses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|status| status == 200)
+    );
+    assert_eq!(parsed["paths"].as_array().map(Vec::len), Some(20));
+    assert_eq!(parsed["builds"], 1);
+    assert!(parsed["hits"].as_u64().unwrap_or(0) >= 19);
+
+    let _ = tx.send(());
+    let _ = handle.join();
+}
+
+#[test]
+fn failed_client_rebuild_keeps_previous_cached_client() {
+    let _http_test_lock = http_test_lock();
+    let previous = current_http_client_config();
+    let mut valid = previous.clone();
+    valid.allow_private_network = true;
+    valid.use_http_proxy = false;
+    valid.use_socks5_proxy = false;
+    configure_http_client(valid.clone()).expect(&crate::tr!("failed-to-update-http-config"));
+
+    let (base_url, tx, handle) = spawn_test_server(4);
+    let script = format!(
+        r#"
+          (async () => {{
+            const response = await fetch("{}/hello?cache=valid");
+            return JSON.stringify({{ status: response.status }});
+          }})()
+        "#,
+        base_url
+    );
+    let first: Value = serde_json::from_str(
+        &run_async_script_unlocked(&script).expect(&crate::tr!("failed-to-execute-script")),
+    )
+    .expect(&crate::tr!("failed-to-parse-result"));
+    let builds_after_valid = first_http_evented_stat(
+        &run_async_script_unlocked(
+            "(async () => JSON.stringify(JSON.parse(__runtime_stats()).httpEvented))()",
+        )
+        .expect(&crate::tr!("failed-to-read-runtime-stats")),
+    );
+
+    let mut invalid = valid.clone();
+    invalid.use_http_proxy = true;
+    invalid.http_proxy = Some("http://[".to_string());
+    configure_http_client(invalid).expect(&crate::tr!("failed-to-update-http-config"));
+    let failed = run_async_script_unlocked(&script);
+    let failed_result: Value =
+        serde_json::from_str(&failed.expect(&crate::tr!("failed-to-execute-script")))
+            .expect(&crate::tr!("failed-to-parse-result"));
+    assert_eq!(failed_result["ok"], false);
+
+    configure_http_client(valid).expect(&crate::tr!("failed-to-restore-http-config"));
+    let second: Value = serde_json::from_str(
+        &run_async_script_unlocked(&script.replace("cache=valid", "cache=restored"))
+            .expect(&crate::tr!("failed-to-execute-script")),
+    )
+    .expect(&crate::tr!("failed-to-parse-result"));
+    let builds_after_restore = first_http_evented_stat(
+        &run_async_script_unlocked(
+            "(async () => JSON.stringify(JSON.parse(__runtime_stats()).httpEvented))()",
+        )
+        .expect(&crate::tr!("failed-to-read-runtime-stats")),
+    );
+
+    configure_http_client(previous).expect(&crate::tr!("failed-to-restore-http-config"));
+    let _ = tx.send(());
+    let _ = handle.join();
+
+    assert_eq!(first["status"], 200);
+    assert_eq!(second["status"], 200);
+    assert_eq!(builds_after_restore, builds_after_valid);
+}
+
+fn first_http_evented_stat(raw: &str) -> u64 {
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .and_then(|value| value["clientBuilds"].as_u64())
+        .unwrap_or_default()
+}
+
+#[test]
+fn changing_client_behavior_rebuilds_worker_client() {
+    let _http_test_lock = http_test_lock();
+    let previous = current_http_client_config();
+    let mut first_config = previous.clone();
+    first_config.allow_private_network = true;
+    first_config.user_agent = Some("breeze-fast-cache-test/1".to_string());
+    configure_http_client(first_config.clone()).expect(&crate::tr!("failed-to-update-http-config"));
+
+    let (base_url, tx, handle) = spawn_test_server(2);
+    let script = format!(
+        r#"
+          (async () => {{
+            const response = await fetch("{}/hello?config=1");
+            return JSON.stringify({{
+              status: response.status,
+              http: JSON.parse(__runtime_stats()).httpEvented
+            }});
+          }})()
+        "#,
+        base_url
+    );
+    let first: Value = serde_json::from_str(
+        &run_async_script_unlocked(&script).expect(&crate::tr!("failed-to-execute-script")),
+    )
+    .expect(&crate::tr!("failed-to-parse-result"));
+
+    let mut second_config = first_config.clone();
+    second_config.user_agent = Some("breeze-fast-cache-test/2".to_string());
+    configure_http_client(second_config).expect(&crate::tr!("failed-to-update-http-config"));
+    let second: Value = serde_json::from_str(
+        &run_async_script_unlocked(&script.replace("config=1", "config=2"))
+            .expect(&crate::tr!("failed-to-execute-script")),
+    )
+    .expect(&crate::tr!("failed-to-parse-result"));
+
+    configure_http_client(previous).expect(&crate::tr!("failed-to-restore-http-config"));
+    let _ = tx.send(());
+    let _ = handle.join();
+
+    assert_eq!(first["status"], 200);
+    assert_eq!(second["status"], 200);
+    assert!(
+        second["http"]["clientBuilds"].as_u64().unwrap_or(0)
+            > first["http"]["clientBuilds"].as_u64().unwrap_or(0)
+    );
 }
 
 #[test]
@@ -427,6 +618,7 @@ fn fetch_abort_concurrent_requests_do_not_leave_pending_http_tasks() {
 // 若出现抖动，优先单独执行本用例，或使用 --test-threads=1 串行执行 fetch 测试集。
 #[test]
 fn fetch_block_private_network_by_default() {
+    let _http_test_lock = http_test_lock();
     let previous = current_http_client_config();
     let mut config = current_http_client_config();
     config.allow_private_network = false;
@@ -462,6 +654,7 @@ fn fetch_block_private_network_by_default() {
 // 若出现抖动，优先单独执行本用例，或使用 --test-threads=1 串行执行 fetch 测试集。
 #[test]
 fn fetch_allow_private_network_when_config_enabled() {
+    let _http_test_lock = http_test_lock();
     let previous = current_http_client_config();
     let mut config = current_http_client_config();
     config.allow_private_network = true;

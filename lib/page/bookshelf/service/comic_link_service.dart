@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:zephyr/main.dart';
 import 'package:zephyr/network/http/picture/picture.dart';
@@ -391,6 +392,22 @@ class ComicLinkService {
         .findFirst();
     if (comic == null) return;
 
+    // Remove the database record and the exact persisted storage root before
+    // the asynchronous compatibility cleanup below. Callers use this method
+    // as a synchronous delete action, so they must not observe a stale
+    // download while the encoded-path cleanup is waiting on the event loop.
+    objectbox.unifiedDownloadBox.remove(comic.id);
+    final storageRoot = comic.storageRoot.trim();
+    if (storageRoot.isNotEmpty) {
+      try {
+        Directory(storageRoot).deleteSync(recursive: true);
+      } catch (e) {
+        logger.w(
+          'Failed to synchronously delete download root: $storageRoot, error: $e',
+        );
+      }
+    }
+
     try {
       await deleteComicDownloadDirectory(comic.source, comic.comicId);
     } catch (e, stackTrace) {
@@ -400,7 +417,5 @@ class ComicLinkService {
         stackTrace: stackTrace,
       );
     }
-
-    objectbox.unifiedDownloadBox.remove(comic.id);
   }
 }

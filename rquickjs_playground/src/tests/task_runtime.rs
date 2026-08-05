@@ -1,4 +1,5 @@
 use crate::AsyncHostRuntime;
+use crate::tests::http_test_lock;
 use crate::web_runtime::{configure_http_client, current_http_client_config};
 use axum::{Json, Router, extract::State, routing::get};
 use serde::Deserialize;
@@ -11,15 +12,20 @@ use tokio::sync::oneshot;
 
 struct HttpPrivateNetworkGuard {
     previous: crate::web_runtime::HttpClientConfig,
+    _lock: std::sync::MutexGuard<'static, ()>,
 }
 
 impl HttpPrivateNetworkGuard {
     fn allow() -> Self {
+        let lock = http_test_lock();
         let previous = current_http_client_config();
         let mut config = previous.clone();
         config.allow_private_network = true;
         configure_http_client(config).expect(&crate::tr!("failed-to-update-http-config"));
-        Self { previous }
+        Self {
+            previous,
+            _lock: lock,
+        }
     }
 }
 

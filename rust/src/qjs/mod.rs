@@ -1847,6 +1847,7 @@ pub fn set_http_proxy(proxy: String) -> Result<()> {
         socks5_proxy: None,
         disable_tls_verify: true,
         allow_private_network: false,
+        ..Default::default()
     })
     .map_err(|err| anyhow!("设置 http 代理失败: {err}"))
 }

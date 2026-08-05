@@ -4,6 +4,8 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:zephyr/object_box/model.dart';
 import 'package:zephyr/page/donwload_task/bloc/dowload_task_bloc.dart';
 import 'package:zephyr/i18n/strings.g.dart';
+import 'package:zephyr/service/download/download_queue_manager.dart';
+import 'package:zephyr/service/download/download_task_status.dart';
 import 'package:zephyr/widgets/toast.dart';
 
 @RoutePage()
@@ -58,7 +60,19 @@ class _DownloadTaskView extends StatelessWidget {
                   .where((t) => t.isDownloading)
                   .toList();
               final pendingTasks = tasks
-                  .where((t) => !t.isDownloading)
+                  .where(
+                    (t) => isDownloadTaskPendingState(
+                      isCompleted: t.isCompleted,
+                      isDownloading: t.isDownloading,
+                      status: t.status,
+                    ),
+                  )
+                  .toList();
+              final failedTasks = tasks
+                  .where((t) => isDownloadTaskFailedStatus(t.status))
+                  .toList();
+              final cancelledTasks = tasks
+                  .where((t) => isDownloadTaskCancelledStatus(t.status))
                   .toList();
 
               return CustomScrollView(
@@ -117,6 +131,66 @@ class _DownloadTaskView extends StatelessWidget {
                       }, childCount: pendingTasks.length),
                     ),
                   ],
+                  if (failedTasks.isNotEmpty) ...[
+                    SliverToBoxAdapter(
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+                        child: Text(
+                          t.download.notificationFailedTitle,
+                          style: const TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.bold,
+                            color: Colors.red,
+                          ),
+                        ),
+                      ),
+                    ),
+                    SliverList(
+                      delegate: SliverChildBuilderDelegate((context, index) {
+                        final task = failedTasks[index];
+                        return _TerminalTaskTile(
+                          key: ValueKey(task.id),
+                          task: task,
+                          onRetry: () =>
+                              DownloadQueueManager.instance.retryTask(task.id),
+                          onDelete: () {
+                            context.read<DowloadTaskBloc>().add(
+                              DowloadTaskEvent.taskDeleted(task.id),
+                            );
+                          },
+                        );
+                      }, childCount: failedTasks.length),
+                    ),
+                  ],
+                  if (cancelledTasks.isNotEmpty) ...[
+                    SliverToBoxAdapter(
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+                        child: Text(
+                          t.download.statusCancelling,
+                          style: const TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.bold,
+                            color: Colors.grey,
+                          ),
+                        ),
+                      ),
+                    ),
+                    SliverList(
+                      delegate: SliverChildBuilderDelegate((context, index) {
+                        final task = cancelledTasks[index];
+                        return _TerminalTaskTile(
+                          key: ValueKey(task.id),
+                          task: task,
+                          onDelete: () {
+                            context.read<DowloadTaskBloc>().add(
+                              DowloadTaskEvent.taskDeleted(task.id),
+                            );
+                          },
+                        );
+                      }, childCount: cancelledTasks.length),
+                    ),
+                  ],
                 ],
               );
             },
@@ -150,7 +224,9 @@ class _DownloadingTaskTile extends StatelessWidget {
         ),
         title: Text(task.comicName),
         subtitle: Text(
-          task.status,
+          isDownloadTaskFailedStatus(task.status)
+              ? downloadTaskFailureMessage(task.status)
+              : task.status,
           style: const TextStyle(color: Colors.blue),
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
@@ -188,6 +264,60 @@ class _DownloadingTaskTile extends StatelessWidget {
               ),
             );
           },
+        ),
+      ),
+    );
+  }
+}
+
+class _TerminalTaskTile extends StatelessWidget {
+  const _TerminalTaskTile({
+    required super.key,
+    required this.task,
+    required this.onDelete,
+    this.onRetry,
+  });
+
+  final DownloadTask task;
+  final VoidCallback onDelete;
+  final VoidCallback? onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final isFailed = isDownloadTaskFailedStatus(task.status);
+    return Card(
+      margin: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      child: ListTile(
+        leading: CircleAvatar(
+          backgroundColor: isFailed ? Colors.red : Colors.grey,
+          child: Icon(
+            isFailed ? Icons.error_outline : Icons.cancel_outlined,
+            color: Colors.white,
+          ),
+        ),
+        title: Text(task.comicName),
+        subtitle: Text(
+          isFailed
+              ? downloadTaskFailureMessage(task.status)
+              : t.download.statusCancelling,
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+        ),
+        trailing: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (onRetry != null)
+              IconButton(
+                tooltip: t.common.retry,
+                icon: const Icon(Icons.refresh),
+                onPressed: onRetry,
+              ),
+            IconButton(
+              tooltip: t.common.delete,
+              icon: const Icon(Icons.delete_outline),
+              onPressed: onDelete,
+            ),
+          ],
         ),
       ),
     );

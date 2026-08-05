@@ -97,12 +97,34 @@ class UnifiedPluginChapterDoc {
   final Map<String, dynamic> extern;
 
   factory UnifiedPluginChapterDoc.fromMap(Map<String, dynamic> map) {
+    final extern = asMap(map['extern']);
+    final url = _firstNonEmptyString([
+      map['url'],
+      map['fileServer'],
+      map['imageUrl'],
+      map['image_url'],
+      map['src'],
+      extern['url'],
+      extern['fileServer'],
+      extern['imageUrl'],
+      extern['image_url'],
+      extern['src'],
+    ]);
+    final path = _firstNonEmptyString([
+      map['path'],
+      map['name'],
+      map['originalName'],
+      extern['path'],
+      extern['name'],
+      _lastUrlSegment(url),
+    ]);
+
     return UnifiedPluginChapterDoc(
-      name: map['name']?.toString() ?? map['originalName']?.toString() ?? '',
-      path: map['path']?.toString() ?? '',
-      url: map['url']?.toString() ?? map['fileServer']?.toString() ?? '',
-      id: map['id']?.toString() ?? '',
-      extern: asMap(map['extern']),
+      name: _firstNonEmptyString([map['name'], map['originalName'], path]),
+      path: path,
+      url: url,
+      id: _firstNonEmptyString([map['id'], extern['id']]),
+      extern: extern,
     );
   }
 
@@ -276,4 +298,22 @@ int _toInt(dynamic value, int fallback) {
     return value.toInt();
   }
   return int.tryParse(value?.toString() ?? '') ?? fallback;
+}
+
+String _firstNonEmptyString(Iterable<dynamic> values) {
+  for (final value in values) {
+    final text = value?.toString().trim() ?? '';
+    if (text.isNotEmpty) {
+      return text;
+    }
+  }
+  return '';
+}
+
+String _lastUrlSegment(String url) {
+  final parsed = Uri.tryParse(url);
+  if (parsed == null || parsed.pathSegments.isEmpty) {
+    return '';
+  }
+  return parsed.pathSegments.last.trim();
 }

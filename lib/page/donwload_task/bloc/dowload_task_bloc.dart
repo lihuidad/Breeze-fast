@@ -7,6 +7,8 @@ import 'package:zephyr/main.dart';
 import 'package:zephyr/object_box/model.dart';
 import 'package:zephyr/object_box/objectbox.g.dart';
 import 'package:zephyr/service/download/download_queue_manager.dart';
+import 'package:zephyr/service/download/download_task_status.dart';
+import 'package:zephyr/i18n/strings.g.dart';
 
 part 'dowload_task_bloc.freezed.dart';
 part 'dowload_task_event.dart';
@@ -31,7 +33,7 @@ class DowloadTaskBloc extends Bloc<DowloadTaskEvent, DowloadTaskState> {
 
   void _watchTasks(Emitter<DowloadTaskState> emit) {
     final watchedQuery = objectbox.downloadTaskBox
-        .query(DownloadTask_.isCompleted.equals(false))
+        .query(DownloadTask_.id.greaterThan(0))
         .order(DownloadTask_.id)
         .watch();
 
@@ -45,12 +47,21 @@ class DowloadTaskBloc extends Bloc<DowloadTaskEvent, DowloadTaskState> {
 
   void _refreshTasks(Emitter<DowloadTaskState> emit) {
     final tasks = objectbox.downloadTaskBox
-        .query(DownloadTask_.isCompleted.equals(false))
+        .query(DownloadTask_.id.greaterThan(0))
         .order(DownloadTask_.id)
         .build()
         .find();
 
-    emit(DowloadTaskState.loaded(tasks: tasks, pendingCount: tasks.length));
+    final pendingCount = tasks
+        .where(
+          (task) => isDownloadTaskPendingState(
+            isCompleted: task.isCompleted,
+            isDownloading: task.isDownloading,
+            status: task.status,
+          ),
+        )
+        .length;
+    emit(DowloadTaskState.loaded(tasks: tasks, pendingCount: pendingCount));
   }
 
   void _handleTasksUpdated(
@@ -74,8 +85,12 @@ class DowloadTaskBloc extends Bloc<DowloadTaskEvent, DowloadTaskState> {
         .build()
         .find();
 
-    for (final task in completedTasks) {
-      objectbox.downloadTaskBox.remove(task.id);
+    final removable = completedTasks
+        .where((task) => task.status == t.download.notificationCompleteTitle)
+        .map((task) => task.id)
+        .toList();
+    if (removable.isNotEmpty) {
+      objectbox.downloadTaskBox.removeMany(removable);
     }
   }
 

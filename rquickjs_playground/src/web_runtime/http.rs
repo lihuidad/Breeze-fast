@@ -1,3 +1,9 @@
+pub(crate) static HTTP_CLIENT_BUILDS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static HTTP_CLIENT_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static HTTP_CLIENT_CACHE_INVALIDATIONS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static HTTP_REQUEST_SUCCEEDED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static HTTP_REQUEST_FAILED: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpClientConfig {
     pub use_http_proxy: bool,
@@ -6,6 +12,11 @@ pub struct HttpClientConfig {
     pub socks5_proxy: Option<String>,
     pub disable_tls_verify: bool,
     pub allow_private_network: bool,
+    pub no_proxy: bool,
+    pub timeout_seconds: u64,
+    pub connect_timeout_seconds: u64,
+    pub follow_redirects: bool,
+    pub user_agent: Option<String>,
 }
 
 impl Default for HttpClientConfig {
@@ -17,18 +28,29 @@ impl Default for HttpClientConfig {
             socks5_proxy: None,
             disable_tls_verify: false,
             allow_private_network: false,
+            no_proxy: false,
+            timeout_seconds: 30,
+            connect_timeout_seconds: 15,
+            follow_redirects: true,
+            user_agent: None,
         }
     }
 }
 
 pub(crate) struct HttpClientState {
     config: HttpClientConfig,
+    client: Option<Client>,
+    client_config: Option<HttpClientConfig>,
+    building: bool,
 }
 
 impl Default for HttpClientState {
     fn default() -> Self {
         Self {
             config: HttpClientConfig::default(),
+            client: None,
+            client_config: None,
+            building: false,
         }
     }
 }
@@ -282,18 +304,46 @@ fn build_multipart_form(plan: HostFormDataPlan) -> AnyResult<MultipartForm> {
 }
 
 fn http_client_state_cell() -> &'static Mutex<HttpClientState> {
-    HTTP_CLIENT_STATE.get_or_init(|| Mutex::new(HttpClientState::default()))
+    &HTTP_CLIENT_STATE
+        .get_or_init(|| (Mutex::new(HttpClientState::default()), Condvar::new()))
+        .0
+}
+
+fn http_client_state_condvar() -> &'static Condvar {
+    &HTTP_CLIENT_STATE
+        .get_or_init(|| (Mutex::new(HttpClientState::default()), Condvar::new()))
+        .1
 }
 
 pub fn configure_http_client(config: HttpClientConfig) -> AnyResult<()> {
     let mut state = http_client_state_cell()
         .lock()
         .map_err(|_| anyhow!(crate::tr!("http-client-state-lock-is-poisoned")))?;
-    state.config = config;
+    if state.config != config {
+        state.config = config.clone();
+        HTTP_CLIENT_CACHE_INVALIDATIONS.fetch_add(1, Ordering::Relaxed);
+    }
+    // Keep the caller's configuration snapshot local as well. Runtime
+    // creation may be followed immediately by restoration of the process
+    // default while the runtime continues asynchronously.
+    WORKER_HTTP_CONFIG.with(|current| *current.borrow_mut() = Some(config.clone()));
+    WORKER_HTTP_CLIENT.with(|cached| {
+        if cached
+            .borrow()
+            .as_ref()
+            .map(|(cached_config, _)| cached_config)
+            != Some(&config)
+        {
+            *cached.borrow_mut() = None;
+        }
+    });
     Ok(())
 }
 
 pub fn current_http_client_config() -> HttpClientConfig {
+    if let Some(config) = WORKER_HTTP_CONFIG.with(|current| current.borrow().clone()) {
+        return config;
+    }
     http_client_state_cell()
         .lock()
         .map(|g| g.config.clone())
@@ -302,10 +352,21 @@ pub fn current_http_client_config() -> HttpClientConfig {
 
 thread_local! {
     static WORKER_HTTP_CONFIG: std::cell::RefCell<Option<HttpClientConfig>> = const { std::cell::RefCell::new(None) };
+    static WORKER_HTTP_CLIENT: std::cell::RefCell<Option<(HttpClientConfig, Client)>> = const { std::cell::RefCell::new(None) };
 }
 
 pub fn set_worker_http_config(config: HttpClientConfig) {
-    WORKER_HTTP_CONFIG.with(|c| *c.borrow_mut() = Some(config));
+    WORKER_HTTP_CONFIG.with(|c| *c.borrow_mut() = Some(config.clone()));
+    WORKER_HTTP_CLIENT.with(|cached| {
+        if cached
+            .borrow()
+            .as_ref()
+            .map(|(cached_config, _)| cached_config)
+            != Some(&config)
+        {
+            *cached.borrow_mut() = None;
+        }
+    });
 }
 
 fn worker_http_config() -> HttpClientConfig {
@@ -317,10 +378,96 @@ fn worker_http_config() -> HttpClientConfig {
 }
 
 fn http_client() -> AnyResult<Client> {
-    let state = http_client_state_cell()
-        .lock()
-        .map_err(|_| anyhow!(crate::tr!("http-client-state-lock-is-poisoned")))?;
-    build_http_client(&state.config)
+    let worker_config = worker_http_config();
+    {
+        let state = http_client_state_cell()
+            .lock()
+            .map_err(|_| anyhow!(crate::tr!("http-client-state-lock-is-poisoned")))?;
+        // Worker overrides are intentionally not inserted into the global
+        // cache. They are short-lived and cannot contaminate another worker.
+        if worker_config != state.config {
+            drop(state);
+            return worker_http_client(&worker_config);
+        }
+    }
+
+    loop {
+        let mut state = http_client_state_cell()
+            .lock()
+            .map_err(|_| anyhow!(crate::tr!("http-client-state-lock-is-poisoned")))?;
+        if state.client_config.as_ref() == Some(&worker_config) {
+            if let Some(client) = state.client.as_ref() {
+                HTTP_CLIENT_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+                return Ok(client.clone());
+            }
+        }
+        if state.building {
+            state = http_client_state_condvar()
+                .wait(state)
+                .map_err(|_| anyhow!(crate::tr!("http-client-state-lock-is-poisoned")))?;
+            drop(state);
+            continue;
+        }
+        state.building = true;
+        drop(state);
+
+        let result = build_http_client_for_config(&worker_config);
+        let mut state = http_client_state_cell()
+            .lock()
+            .map_err(|_| anyhow!(crate::tr!("http-client-state-lock-is-poisoned")))?;
+        state.building = false;
+        let config_changed = state.config != worker_config;
+        match result {
+            Ok(client) => {
+                if config_changed {
+                    http_client_state_condvar().notify_all();
+                    continue;
+                }
+                state.client_config = Some(worker_config.clone());
+                state.client = Some(client.clone());
+                http_client_state_condvar().notify_all();
+                return Ok(client);
+            }
+            Err(error) => {
+                http_client_state_condvar().notify_all();
+                return Err(error);
+            }
+        }
+    }
+}
+
+fn worker_http_client(config: &HttpClientConfig) -> AnyResult<Client> {
+    if let Some(client) = WORKER_HTTP_CLIENT.with(|cached| {
+        cached
+            .borrow()
+            .as_ref()
+            .filter(|(cached_config, _)| cached_config == config)
+            .map(|(_, client)| client.clone())
+    }) {
+        HTTP_CLIENT_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+        return Ok(client);
+    }
+
+    let client = build_http_client_for_config(config)?;
+    WORKER_HTTP_CLIENT.with(|cached| {
+        *cached.borrow_mut() = Some((config.clone(), client.clone()));
+    });
+    Ok(client)
+}
+
+fn build_http_client_for_config(config: &HttpClientConfig) -> AnyResult<Client> {
+    let client = build_http_client_ex(
+        config,
+        BuildHttpClientOptions {
+            no_proxy: config.no_proxy,
+            timeout: Some(Duration::from_secs(config.timeout_seconds.max(1))),
+            connect_timeout: Some(Duration::from_secs(config.connect_timeout_seconds.max(1))),
+            follow_redirects: Some(config.follow_redirects),
+            user_agent: config.user_agent.clone(),
+        },
+    )?;
+    HTTP_CLIENT_BUILDS.fetch_add(1, Ordering::Relaxed);
+    Ok(client)
 }
 
 fn normalize_http_proxy_url(raw: &str) -> String {
@@ -608,16 +755,20 @@ async fn http_request_inner_async(
 ) -> AnyResult<String> {
     let method =
         Method::from_bytes(method.as_bytes()).context(crate::tr!("failed-to-parse-http-method"))?;
+    let request_started_at = Instant::now();
     ensure_http_target_allowed(&url).await?;
+    let security_elapsed = request_started_at.elapsed();
     let mut headers_map = Map::new();
     let headers_value: Value = serde_json::from_str(&headers_json)
         .context(crate::tr!("failed-to-parse-http-headers-json"))?;
+    let client_started_at = Instant::now();
     let client = http_client()?;
+    let client_elapsed = client_started_at.elapsed();
     let mut offload_body_to_native = false;
     let mut formdata_body = false;
     let mut plain_headers: Vec<(String, String)> = Vec::new();
 
-    let mut builder = client.request(method, &url);
+    let mut builder = client.request(method.clone(), &url);
 
     if let Value::Object(obj) = headers_value {
         for (key, value) in obj {
@@ -660,10 +811,26 @@ async fn http_request_inner_async(
         builder = builder.body(content);
     }
 
-    let response = builder
-        .send()
-        .await
-        .context(crate::tr!("failed-to-send-http-request"))?;
+    let send_started_at = Instant::now();
+    let response = match builder.send().await {
+        Ok(response) => {
+            HTTP_REQUEST_SUCCEEDED.fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(
+                target: "http.performance",
+                method = %method,
+                url = %url,
+                security_ms = security_elapsed.as_secs_f64() * 1000.0,
+                client_ms = client_elapsed.as_secs_f64() * 1000.0,
+                first_byte_ms = send_started_at.elapsed().as_secs_f64() * 1000.0,
+                "HTTP response headers received"
+            );
+            response
+        }
+        Err(error) => {
+            HTTP_REQUEST_FAILED.fetch_add(1, Ordering::Relaxed);
+            return Err(error).context(crate::tr!("failed-to-send-http-request"));
+        }
+    };
     let auto_offload_body = should_auto_offload_response(response.headers());
     let status = response.status();
     let final_url = response.url().to_string();
@@ -677,11 +844,21 @@ async fn http_request_inner_async(
     }
 
     if offload_body_to_native || auto_offload_body {
+        let body_started_at = Instant::now();
         let body_bytes = response
             .bytes()
             .await
             .context(crate::tr!("failed-to-read-http-response-body-bytes"))?
             .to_vec();
+        tracing::debug!(
+            target: "http.performance",
+            method = %method,
+            url = %url,
+            body_ms = body_started_at.elapsed().as_secs_f64() * 1000.0,
+            total_ms = request_started_at.elapsed().as_secs_f64() * 1000.0,
+            bytes = body_bytes.len(),
+            "HTTP response body read"
+        );
 
         let native_buffer_id = NATIVE_BUF_ID.fetch_add(1, Ordering::Relaxed);
         let body_len = body_bytes.len();
@@ -716,10 +893,20 @@ async fn http_request_inner_async(
         .to_string());
     }
 
+    let body_started_at = Instant::now();
     let body_text = response
         .text()
         .await
         .context(crate::tr!("failed-to-read-http-response-body"))?;
+    tracing::debug!(
+        target: "http.performance",
+        method = %method,
+        url = %url,
+        body_ms = body_started_at.elapsed().as_secs_f64() * 1000.0,
+        total_ms = request_started_at.elapsed().as_secs_f64() * 1000.0,
+        bytes = body_text.len(),
+        "HTTP response body read"
+    );
 
     Ok(json!({
         "ok": true,

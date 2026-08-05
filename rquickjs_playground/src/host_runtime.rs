@@ -802,6 +802,7 @@ impl AsyncHostRuntime {
         }
         let cache_scope_id_for_worker = cache_scope_id.clone();
         let options_for_worker = options;
+        let http_config_for_worker = crate::web_runtime::current_http_client_config();
         let (tx, mut rx) = tokio_mpsc::unbounded_channel::<WorkerSignal>();
         let tx_for_worker = tx.clone();
         let states = Arc::new(Mutex::new(HashMap::<u64, TaskState>::new()));
@@ -848,6 +849,8 @@ impl AsyncHostRuntime {
                         return;
                     }
                 };
+
+                crate::web_runtime::set_worker_http_config(http_config_for_worker);
 
                 host.set_worker_signal_tx(tx_for_worker.clone());
 

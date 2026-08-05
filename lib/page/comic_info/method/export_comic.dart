@@ -147,6 +147,7 @@ Future<String> _exportComicAsFolder(
   String? exportPath,
 }) async {
   final download = _getDownload(comicId, from: from);
+  await _ensureDownloadCompleteForExport(download);
   final detail = _exportDetail(download);
   final title = download.title;
   final root = exportPath ?? await createDownloadDir();
@@ -215,6 +216,7 @@ Future<String> _exportComicAsZip(
   String? exportPath,
 }) async {
   final download = _getDownload(comicId, from: from);
+  await _ensureDownloadCompleteForExport(download);
   final detail = _exportDetail(download);
   final title = download.title;
   final maxPath = _getMaxPathLength();
@@ -293,13 +295,69 @@ UnifiedComicDownload _getDownload(String comicId, {required String from}) {
   }
 
   final fallback = objectbox.unifiedDownloadBox
-      .query(UnifiedComicDownload_.comicId.equals(comicId))
+      .query(
+        UnifiedComicDownload_.source
+            .equals(from)
+            .and(UnifiedComicDownload_.comicId.equals(comicId)),
+      )
       .build()
       .findFirst();
   if (fallback != null) {
     return fallback;
   }
   throw StateError(t.comicInfo.exportComicNotFound(comicId: comicId));
+}
+
+Future<void> _ensureDownloadCompleteForExport(
+  UnifiedComicDownload download,
+) async {
+  final missing = <String>[];
+  final chapters = resolveDownloadChapters(download);
+  if (chapters.isEmpty) {
+    throw StateError('no downloaded chapters are available for export');
+  }
+
+  for (final chapter in chapters) {
+    final chapterLabel = chapter.displayName.isEmpty
+        ? chapter.effectiveStorageId
+        : chapter.displayName;
+    if (chapter.images.isEmpty) {
+      missing.add('chapter $chapterLabel has no images');
+      continue;
+    }
+    for (final image in chapter.images) {
+      final cachedPath = await findCachedPicturePath(
+        from: download.source,
+        path: image.path,
+        cartoonId: download.comicId,
+        chapterId: chapter.effectiveStorageId,
+      );
+      if (cachedPath.isEmpty) {
+        missing.add('chapter $chapterLabel image ${image.path} is missing');
+        continue;
+      }
+      final file = File(cachedPath);
+      if (!await file.exists() || await file.length() == 0) {
+        missing.add('chapter $chapterLabel image ${image.path} is empty');
+      }
+      if (await hasPartialPictureFile(
+        from: download.source,
+        path: image.path,
+        cartoonId: download.comicId,
+        chapterId: chapter.effectiveStorageId,
+      )) {
+        missing.add(
+          'chapter $chapterLabel image ${image.path} has a .part file',
+        );
+      }
+    }
+  }
+
+  if (missing.isNotEmpty) {
+    final preview = missing.take(12).join('; ');
+    final suffix = missing.length > 12 ? '; ...' : '';
+    throw StateError('download is incomplete: $preview$suffix');
+  }
 }
 
 Map<String, dynamic> _exportDetail(UnifiedComicDownload download) {

@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, TryRecvError};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -80,7 +80,9 @@ use self::fs_ops::{
     fs_task_dispatch, fs_truncate, fs_unlink, fs_utimes, fs_write_file,
 };
 use self::http::{
-    HttpClientState, cleanup_stale_pending, cleanup_stale_pending_abort, http_io_sem, http_req_pool,
+    HTTP_CLIENT_BUILDS, HTTP_CLIENT_CACHE_HITS, HTTP_CLIENT_CACHE_INVALIDATIONS,
+    HTTP_REQUEST_FAILED, HTTP_REQUEST_SUCCEEDED, HttpClientState, cleanup_stale_pending,
+    cleanup_stale_pending_abort, http_io_sem, http_req_pool,
 };
 use self::native_buffer::{NATIVE_BUF_ID, native_pool, start_native_buffer_gc_loop};
 use self::state::{cleanup_stale_body_state, cleanup_stale_fetch_state};
@@ -406,7 +408,7 @@ static FS_REQ_ID: AtomicU64 = AtomicU64::new(1);
 static FS_REQ_POOL: OnceLock<Mutex<HashMap<u64, PendingTask>>> = OnceLock::new();
 static TIMER_REQ_ID: AtomicU64 = AtomicU64::new(1);
 static TIMER_REQ_EVENT_POOL: OnceLock<Mutex<HashMap<u64, PendingAbortTask>>> = OnceLock::new();
-static HTTP_CLIENT_STATE: OnceLock<Mutex<HttpClientState>> = OnceLock::new();
+static HTTP_CLIENT_STATE: OnceLock<(Mutex<HttpClientState>, Condvar)> = OnceLock::new();
 static HTTP_IO_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
 static FS_IO_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
 static HTTP_STALE_DROPS: AtomicU64 = AtomicU64::new(0);
@@ -1358,6 +1360,11 @@ pub fn runtime_stats() -> String {
         },
         "httpEvented": {
             "canceled": HTTP_EVENT_CANCELED.load(Ordering::Relaxed),
+            "clientBuilds": HTTP_CLIENT_BUILDS.load(Ordering::Relaxed),
+            "clientCacheHits": HTTP_CLIENT_CACHE_HITS.load(Ordering::Relaxed),
+            "clientCacheInvalidations": HTTP_CLIENT_CACHE_INVALIDATIONS.load(Ordering::Relaxed),
+            "requestsSucceeded": HTTP_REQUEST_SUCCEEDED.load(Ordering::Relaxed),
+            "requestsFailed": HTTP_REQUEST_FAILED.load(Ordering::Relaxed),
         },
         "fsEvented": {
             "canceled": FS_EVENT_CANCELED.load(Ordering::Relaxed),

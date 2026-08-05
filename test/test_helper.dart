@@ -5,6 +5,7 @@ import 'package:zephyr/main.dart';
 import 'package:zephyr/network/sync/sync_device_id.dart';
 import 'package:zephyr/object_box/model.dart';
 import 'package:zephyr/object_box/object_box.dart';
+import 'package:zephyr/util/rust_loader.dart';
 
 /// 测试辅助类：在独立的临时目录创建 ObjectBox，并设置全局 [objectbox]。
 ///
@@ -16,6 +17,7 @@ class TestObjectBoxHelper {
   static ObjectBox? _objectBox;
 
   static Future<void> setUpTestObjectBox() async {
+    await initRustLib();
     _tempDir = await Directory.systemTemp.createTemp('breeze_test_');
     ObjectBox.resetForTests();
     _objectBox = await ObjectBox.create(dbRootPath: _tempDir!.path);

@@ -4,12 +4,14 @@ import 'package:zephyr/page/download/models/download_chapter.dart';
 class EpsWidget extends StatefulWidget {
   final DownloadChapter chapter;
   final bool downloaded;
+  final bool alreadyDownloaded;
   final Function(String selectionKey) onUpdateDownloadInfo;
 
   const EpsWidget({
     super.key,
     required this.chapter,
     required this.downloaded,
+    this.alreadyDownloaded = false,
     required this.onUpdateDownloadInfo,
   });
 
@@ -64,8 +66,12 @@ class _EpsWidgetState extends State<EpsWidget> {
           crossAxisAlignment: CrossAxisAlignment.center,
           children: <Widget>[
             Icon(
-              isChecked ? Icons.check_circle : Icons.radio_button_unchecked,
-              color: isChecked
+              isChecked
+                  ? Icons.check_circle
+                  : widget.alreadyDownloaded
+                  ? Icons.check_circle_outline
+                  : Icons.radio_button_unchecked,
+              color: isChecked || widget.alreadyDownloaded
                   ? colorScheme.primary
                   : colorScheme.onSurfaceVariant,
               size: 22,
@@ -76,8 +82,10 @@ class _EpsWidgetState extends State<EpsWidget> {
                 widget.chapter.displayName,
                 style: TextStyle(
                   fontSize: 15,
-                  fontWeight: isChecked ? FontWeight.w600 : FontWeight.w500,
-                  color: isChecked
+                  fontWeight: isChecked || widget.alreadyDownloaded
+                      ? FontWeight.w600
+                      : FontWeight.w500,
+                  color: isChecked || widget.alreadyDownloaded
                       ? colorScheme.onSurface
                       : colorScheme.onSurfaceVariant,
                 ),

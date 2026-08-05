@@ -1,4 +1,5 @@
 import 'package:zephyr/main.dart';
+import 'package:zephyr/service/download/download_tuning.dart';
 import 'package:zephyr/network/http/picture/picture.dart';
 import 'package:zephyr/plugin/plugin_registry_service.dart';
 import 'package:zephyr/service/download/download_cancel_signal.dart';
@@ -43,7 +44,7 @@ Future<String> downloadCoverAsset({
   );
 }
 
-Future<void> downloadImageJobs({
+Future<bool> downloadImageJobs({
   required String from,
   required List<DownloadImageJob> jobs,
   int? concurrency,
@@ -53,9 +54,15 @@ Future<void> downloadImageJobs({
   required DownloadProgressReporter reporter,
   Future<void> Function(Object error, DownloadImageJob job)? onError,
 }) async {
+  final metrics = _DownloadMetrics(
+    source: from,
+    total: jobs.length,
+    concurrency: (concurrency ?? 8).clamp(1, 32).toInt(),
+  );
   if (jobs.isEmpty) {
+    metrics.complete(0);
     reporter.updateMessage('下载图片: 100%');
-    return;
+    return true;
   }
 
   // A malformed plugin response can contain the same image more than once.
@@ -82,7 +89,7 @@ Future<void> downloadImageJobs({
   }
 
   final pendingJobs = uniqueJobs.values.toList(growable: false);
-  final workerCount = (concurrency ?? 12).clamp(1, pendingJobs.length);
+  final workerCount = (concurrency ?? 8).clamp(1, pendingJobs.length).toInt();
   final failedJobs = await _runImagePass(
     from: from,
     jobs: pendingJobs,
@@ -96,8 +103,9 @@ Future<void> downloadImageJobs({
   );
 
   if (failedJobs.isEmpty) {
+    metrics.complete(pendingJobs.length);
     reporter.updateMessage('下载图片: 100%');
-    return;
+    return true;
   }
 
   // The first pass already retries transient HTTP failures. A second pass is
@@ -107,7 +115,7 @@ Future<void> downloadImageJobs({
   final remainingFailedJobs = await _runImagePass(
     from: from,
     jobs: failedJobs,
-    workerCount: workerCount.clamp(1, failedJobs.length),
+    workerCount: workerCount.clamp(1, failedJobs.length).toInt(),
     qjsRuntimeName: qjsRuntimeName,
     qjsTaskGroupKey: qjsTaskGroupKey,
     ensureTaskRunning: ensureTaskRunning,
@@ -119,6 +127,32 @@ Future<void> downloadImageJobs({
     logger.w(
       'supplement image pass finished with failures: '
       '${remainingFailedJobs.length}/${failedJobs.length}',
+    );
+  }
+  metrics.complete(pendingJobs.length - remainingFailedJobs.length);
+  return remainingFailedJobs.isEmpty;
+}
+
+class _DownloadMetrics {
+  _DownloadMetrics({
+    required this.source,
+    required this.total,
+    required this.concurrency,
+  }) : stopwatch = Stopwatch()..start();
+
+  final String source;
+  final int total;
+  final int concurrency;
+  final Stopwatch stopwatch;
+
+  void complete(int successful) {
+    stopwatch.stop();
+    final elapsedMs = stopwatch.elapsedMilliseconds;
+    logger.i(
+      'download summary source=$source total=$total success=$successful '
+      'failed=${total - successful} concurrency=$concurrency '
+      'elapsedMs=$elapsedMs avgImageMs=${total == 0 ? 0 : elapsedMs ~/ total} '
+      'imagesPerSecond=${elapsedMs == 0 ? 0 : (successful * 1000 / elapsedMs).toStringAsFixed(2)}',
     );
   }
 }
@@ -189,6 +223,8 @@ Future<bool> _downloadSingleJob({
   Future<void> Function(Object error, DownloadImageJob job)? onError,
   PictureType pictureType = PictureType.comic,
 }) async {
+  final stopwatch = Stopwatch()..start();
+  var success = false;
   try {
     final result = await downloadPicture(
       from: from,
@@ -207,10 +243,11 @@ Future<bool> _downloadSingleJob({
     if (result == '404') {
       logger.w(
         'image download failed after retries: '
-        'source=$from chapter=${job.chapterId} path=${job.path}',
+        'source=$from chapter=${job.chapterId} path=${job.path} url=${job.url}',
       );
       return false;
     }
+    success = true;
     return true;
   } catch (error) {
     if (error is DownloadTaskCancelledException) {
@@ -218,7 +255,7 @@ Future<bool> _downloadSingleJob({
     }
     logger.w(
       'image download error: source=$from chapter=${job.chapterId} '
-      'path=${job.path}',
+      'path=${job.path} url=${job.url}',
       error: error,
     );
     if (onError != null) {
@@ -230,15 +267,23 @@ Future<bool> _downloadSingleJob({
       return false;
     }
     return false;
+  } finally {
+    if (DownloadTuning.current.performanceDiagnostics) {
+      logger.d(
+        'download image timing source=$from chapter=${job.chapterId} '
+        'path=${job.path} success=$success elapsedMs=${stopwatch.elapsedMilliseconds}',
+      );
+    }
   }
 }
 
 const _kJmPluginUuid = 'bf99008d-010b-4f17-ac7c-61a9b57dc3d9';
 
-int imageConcurrencyForPlugin(String pluginId) {
+int imageConcurrencyForPlugin(String pluginId, {DownloadTuning? tuning}) {
+  final activeTuning = tuning ?? DownloadTuning.current;
   final normalized = pluginId.trim().toLowerCase();
   if (normalized == _kJmPluginUuid) {
-    return 8;
+    return activeTuning.jmImageConcurrency.clamp(1, 32).toInt();
   }
   final pluginInfo = PluginRegistryService.I.getCachedPluginInfo(pluginId);
   final searchable = [
@@ -250,7 +295,7 @@ int imageConcurrencyForPlugin(String pluginId) {
         '',
   ].join(' ');
   if (searchable.contains('hitomi')) {
-    return 16;
+    return activeTuning.hitomiImageConcurrency.clamp(1, 32).toInt();
   }
-  return 12;
+  return activeTuning.imageConcurrency.clamp(1, 32).toInt();
 }
